@@ -251,6 +251,7 @@ struct ReplacementRulesView: View {
             for item in archive.rules {
                 let bookID = item.scope == .currentBook ? item.bookID : nil
                 let order = ReplacementRuleStore.nextOrderIndex(scope: item.scope,
+                                                                bookID: bookID,
                                                                 store: store)
                 let rule = ReplacementRule(name: item.name,
                                            findText: item.findText,

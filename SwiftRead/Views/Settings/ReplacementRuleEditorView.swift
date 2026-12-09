@@ -328,6 +328,7 @@ struct ReplacementRuleEditorView: View {
             rule.updatedAt = Date()
         } else {
             let order = ReplacementRuleStore.nextOrderIndex(scope: scope,
+                                                            bookID: finalBookID,
                                                             store: store)
             let newRule = ReplacementRule(name: displayName,
                                           findText: findText,
