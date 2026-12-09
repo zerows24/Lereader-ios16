@@ -1,0 +1,50 @@
+#!/bin/bash
+# 离线单元测试：XPath / jsoup / 规则路由 / JSONPath。
+# 不访问网络，编译同一套引擎源码后直接跑断言。
+set -e
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/TapZoneSettings.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/Chapter.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/RemoteBookLink.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Utilities/AppPaths.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteChapterCache.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteSearchService.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/ChapterMatcher.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteSourceSwitch.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteSourceMatchPolicy.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteCatalogSnapshot.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteCatalogDiff.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteCatalogRefresh.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Views/Discover/MultiSourceSearchViewModel.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Views/Library/RemoteBookSourceSearchViewModel.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Discover/DiscoverPinnedSources.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Discover/DiscoverSourceCatalog.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Views/Discover/SourceBrowseViewModel.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/FontWeightLogic.swift" "$WORK/"
+cp "$ROOT/SwiftRead/EPUBParser/EPUBPath.swift" "$WORK/"
+cp "$ROOT/SwiftRead/EPUBParser/EPUBImageSource.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/StringNormalization.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/TextPurifier.swift" "$WORK/"
+cp "$ROOT/tools/source-compat/tests/PurifierTypeStubs.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Search/"{SearchScope,ExactMatchPolicy}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Views/Search/GlobalSearchViewModel.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSummaryText.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookDetailInfo.swift" "$WORK/"
+cp "$ROOT/SwiftRead/EPUBParser/HTMLTokenizer.swift" "$WORK/"
+cp "$ROOT/SwiftRead/EPUBParser/OPFParser.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{LegadoCompat,XPathEngine,JsoupBridge,BookSourceVariableStore,BookSourceRuntime,ContentQuality,HTMLEngine,LegadoRuleEngine,LegadoJavaScriptEngine,LegadoJavaRuntime,BookSourceNetwork,BookSourceService,BookSourceMaintenance,BookSourceParser,BookSourceStore,BookSourceDiagnosticReport,BookSourceBatchOperations}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/"{ReaderPerformanceSettings,ReaderPerformanceStore}.swift "$WORK/"
+# 书籍删除隔离测试：真实模型 + LibraryStore + 路径安全层，BookFileStore 用测试替身。
+cp "$ROOT/SwiftRead/Models/"{Book,ReadingProgress,ReplacementRule,PageContent}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/"{BookFilePathSafety,LibraryStore}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
+cp "$ROOT/tools/source-compat/tests/BookFileStoreTestStub.swift" "$WORK/"
+cp "$ROOT/tools/source-compat/tests/UnitTests.swift" "$WORK/"
+
+swiftc -O -disable-sandbox -o "$WORK/tests" "$WORK"/*.swift
+"$WORK/tests"

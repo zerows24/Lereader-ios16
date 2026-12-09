@@ -1,0 +1,56 @@
+import Foundation
+
+/// 发现页书源列表的过滤与排序。纯计算，便于离线覆盖「禁用书源不可见」
+/// 「置顶顺序」「取消置顶回原序」这些最容易出错的地方。
+///
+/// 「只显示已启用书源」这条规则在这里再挡一次：即使调用方把全量书源传进来，
+/// 禁用的、非文本的书源也不会出现在结果里。
+enum DiscoverSourceCatalog {
+    /// 关键词匹配：书源名称、分组、备注。不区分大小写，忽略首尾空白。
+    static func matches(_ source: BookSource, query: String) -> Bool {
+        let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !keyword.isEmpty else { return true }
+        let haystack = [source.name, source.group, source.comment]
+            .joined(separator: "\n")
+            .lowercased()
+        return haystack.contains(keyword)
+    }
+
+    /// 先剔除禁用 / 非文本书源，再按关键词过滤，最后按「置顶顺序 + 原有相对顺序」排序。
+    static func visibleSources(all sources: [BookSource],
+                               query: String,
+                               pinnedKeys: [String]) -> [BookSource] {
+        let filtered = sources
+            .filter { $0.enabled && $0.type == 0 }
+            .filter { matches($0, query: query) }
+        return order(filtered, pinnedKeys: pinnedKeys)
+    }
+
+    /// 置顶的排前面（按用户置顶顺序），其余保持传入顺序。
+    /// 传入顺序由 `BookSourceStore` 维护，这里不重新排序，避免打乱书源原始顺序。
+    static func order(_ sources: [BookSource], pinnedKeys: [String]) -> [BookSource] {
+        guard !pinnedKeys.isEmpty, !sources.isEmpty else { return sources }
+        var byKey: [String: BookSource] = [:]
+        for source in sources { byKey[source.dedupeKey] = source }
+
+        var pinned: [BookSource] = []
+        var used = Set<String>()
+        for key in pinnedKeys {
+            guard let source = byKey[key], !used.contains(key) else { continue }
+            pinned.append(source)
+            used.insert(key)
+        }
+        let rest = sources.filter { !used.contains($0.dedupeKey) }
+        return pinned + rest
+    }
+
+    /// 某个书源当前是否置顶。
+    static func isPinned(_ source: BookSource, pinnedKeys: [String]) -> Bool {
+        pinnedKeys.contains(source.dedupeKey)
+    }
+
+    /// 清理已删除书源的置顶记录（禁用书源仍在全部书源里，记录保留）。
+    static func cleanedPinnedKeys(_ pinnedKeys: [String], allSources: [BookSource]) -> [String] {
+        DiscoverPinnedSources.pruned(pinnedKeys, existingKeys: Set(allSources.map(\.dedupeKey)))
+    }
+}

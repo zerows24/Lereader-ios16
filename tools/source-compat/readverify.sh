@@ -1,0 +1,19 @@
+#!/bin/bash
+# 远程阅读链路校验（真实网络）：目录 → 首/中/末章正文 → 进度恢复 → 缓存。
+# 用法：tools/source-compat/readverify.sh <BookSources.json> [书源名关键字]
+set -e
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/Chapter.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/RemoteBookLink.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteChapterCache.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{LegadoCompat,XPathEngine,JsoupBridge,BookSourceVariableStore,BookSourceRuntime,ContentQuality,HTMLEngine,LegadoRuleEngine,LegadoJavaScriptEngine,LegadoJavaRuntime,BookSourceNetwork,BookSourceService}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
+cp "$ROOT/tools/source-compat/ReadVerify.swift" "$WORK/"
+
+swiftc -O -o "$WORK/readverify" "$WORK"/*.swift
+"$WORK/readverify" "$@"

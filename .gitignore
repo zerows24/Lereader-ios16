@@ -1,0 +1,41 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Xcode
+build/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xcodeproj/project.xcworkspace/xcuserdata/
+*.xcodeproj/xcuserdata/
+*.moved-aside
+*.hmap
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# 构建产物
+Payload/
+*.zip
+
+# 本地工具与工作区数据
+.workbuddy/
+.vscode/
+.idea/
+
+# 测试数据与过程文档不入库（本地保留）
+docs/UI优化/
+docs/书架管理测试截图/
+docs/书源兼容性/
+docs/书源系统/
+docs/章节标题上边距/
+docs/翻页手势测试截图/
+docs/长按封面缩放/
+docs/深色模式图标-*.png

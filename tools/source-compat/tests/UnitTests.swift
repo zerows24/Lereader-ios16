@@ -1,0 +1,3904 @@
+import Foundation
+import SwiftData
+import CryptoKit
+
+
+
+/// 换源提交的假书籍：只实现换源会写的字段，不需要 SwiftData。
+final class FakeSwitchBook: RemoteSwitchBook {
+    var remoteLinkData: Data?
+    var remoteChapterKey: String
+    var remoteChapterCount: Int
+    var lastReadChapter: Int
+    var lastReadCharOffset: Int
+    var lastReadPage: Int
+    var totalProgress: Double
+
+    init(linkData: Data? = nil, chapterKey: String = "", chapterCount: Int = 0,
+         lastReadChapter: Int = 0, offset: Int = 0, page: Int = 0, progress: Double = 0) {
+        self.remoteLinkData = linkData
+        self.remoteChapterKey = chapterKey
+        self.remoteChapterCount = chapterCount
+        self.lastReadChapter = lastReadChapter
+        self.lastReadCharOffset = offset
+        self.lastReadPage = page
+        self.totalProgress = progress
+    }
+}
+
+/// 并发观测：记录同时在跑的搜索数峰值。
+actor SearchConcurrencyTracker {
+    private var active = 0
+    private(set) var peak = 0
+    private(set) var calls = 0
+
+    func begin() {
+        active += 1
+        calls += 1
+        peak = max(peak, active)
+    }
+
+    func end() { active -= 1 }
+}
+
+/// 离线单元测试：不访问网络，只验证规则引擎的行为。
+///
+/// 运行：tools/source-compat/test.sh
+// MARK: - M18-F/G 全局搜索测试辅助
+//
+// 放在文件作用域而不是 main() 里的局部函数：搜索器闭包是 @Sendable，
+// 局部函数会被推断成 MainActor 隔离，无法在闭包里调用。
+
+    func gSource(_ name: String,
+                 _ url: String,
+                 enabled: Bool = true,
+                 searchURL: String = "https://g.example/search?q={{key}}") -> BookSource {
+        let raw = (try? JSONSerialization.data(withJSONObject:
+            ["bookSourceName": name, "bookSourceUrl": url])) ?? Data()
+        return BookSource(id: UUID(), name: name, group: "测试组", sourceURL: url, type: 0,
+                          enabled: enabled, enabledExplore: false, exploreURL: "",
+                          searchURL: searchURL, header: "", comment: "", weight: 0,
+                          lastUpdateTime: 0, importedAt: Date(), collectionName: nil, rawJSON: raw)
+    }
+
+    func gBook(_ name: String, _ author: String,
+               source: BookSource, path: String, chapter: String = "") -> RemoteBook {
+        RemoteBook(sourceID: source.id, name: name, author: author, kind: "",
+                   intro: "", coverURL: "", bookURL: path, lastChapter: chapter)
+    }
+
+    func gHit(_ title: String, _ author: String, source: BookSource,
+              path: String = "https://g.example/book/1") -> RemoteSearchHit {
+        RemoteSearchHit(book: gBook(title, author, source: source, path: path),
+                        sourceID: source.id, sourceURL: source.sourceURL, sourceName: source.name)
+    }
+
+@main
+struct UnitTests {
+    static var passed = 0
+    static var failed = 0
+
+    static func check(_ name: String, _ actual: String, _ expected: String) {
+        if actual == expected {
+            passed += 1
+            print("  ✓ \(name)")
+        } else {
+            failed += 1
+            print("  ✗ \(name)\n      期望: \(expected)\n      实际: \(actual)")
+        }
+    }
+
+    static func checkContains(_ name: String, _ actual: String, _ needle: String) {
+        if actual.contains(needle) {
+            passed += 1
+            print("  ✓ \(name)")
+        } else {
+            failed += 1
+            print("  ✗ \(name)\n      期望包含: \(needle)\n      实际: \(actual)")
+        }
+    }
+
+    static let html = """
+    <html><body>
+      <div id="content" class="box main">
+        <p class="line">第一段</p>
+        <p class="line">第二段</p>
+        <a href="/book/1.html" title="书一">书一</a>
+        <a href="https://example.com/book/2.html">书二</a>
+      </div>
+      <div class="item" data-id="42"><span class="name">条目</span></div>
+      <div class="item special"><span class="name">条目二</span></div>
+    </body></html>
+    """
+
+
+    // MARK: - M14 测试辅助
+
+    /// 不联网的取数器：记录调用次数与被传进来的章节（含 requestSpec）。
+    final class FakeProvider: RemoteChapterProviding, @unchecked Sendable {
+        var toc: RemoteBookDetail
+        var texts: [String: String]
+        var failOnce: Set<String> = []
+        var delayNanoseconds: UInt64 = 0
+        private let lock = NSLock()
+        private var callLog: [RemoteChapter] = []
+        private var failed: Set<String> = []
+
+        init(toc: RemoteBookDetail, texts: [String: String]) {
+            self.toc = toc
+            self.texts = texts
+        }
+
+        var calls: [RemoteChapter] {
+            lock.lock(); defer { lock.unlock() }
+            return callLog
+        }
+
+        func tableOfContents(link: RemoteBookLink) async throws -> RemoteBookDetail { toc }
+
+        func chapterText(_ chapter: RemoteChapter, link: RemoteBookLink) async throws -> String {
+            lock.lock()
+            callLog.append(chapter)
+            let shouldFail = failOnce.contains(chapter.id) && !failed.contains(chapter.id)
+            if shouldFail { failed.insert(chapter.id) }
+            lock.unlock()
+            if delayNanoseconds > 0 {
+                try? await Task.sleep(nanoseconds: delayNanoseconds)
+            }
+            if shouldFail { throw URLError(.notConnectedToInternet) }
+            return texts[chapter.id] ?? ""
+        }
+    }
+
+    /// C3 测试用：构造一条远程搜索结果。
+    static func remoteBook(_ name: String, author: String, source: BookSource,
+                           chapter: String = "", suffix: String = "1") -> RemoteBook {
+        RemoteBook(sourceID: source.id, name: name, author: author, kind: "",
+                   intro: "", coverURL: "",
+                   bookURL: "https://switch.example/\(source.name)/\(suffix)",
+                   lastChapter: chapter)
+    }
+
+    /// C3 测试用：一套不联网的半屏换源 ViewModel。
+    @MainActor
+    static func makeSwitchVM(searcher: @escaping MultiSourceSearchEngine.Searcher,
+                             toc: @escaping RemoteBookSourceSearchViewModel.TocLoader = { _, _ in [] })
+    -> RemoteBookSourceSearchViewModel {
+        RemoteBookSourceSearchViewModel(
+            bookTitle: "斗破苍穹",
+            author: "天蚕土豆",
+            currentSourceURL: "https://switch-a.example",
+            currentSourceName: "书源甲",
+            currentLatestChapter: "第1655章 尾声",
+            searcher: searcher,
+            tocLoader: toc,
+            maxConcurrent: { 2 })
+    }
+
+    static func gateRun(limit: Int) async -> (peak: Int, completed: Int) {
+        let lock = NSLock()
+        var active = 0
+        var peak = 0
+        var waiters: [CheckedContinuation<Void, Never>] = []
+
+        func acquire() async {
+            lock.lock()
+            if active < limit {
+                active += 1
+                peak = max(peak, active)
+                lock.unlock()
+                return
+            }
+            lock.unlock()
+            await withCheckedContinuation { continuation in
+                lock.lock()
+                if active < limit {
+                    active += 1
+                    peak = max(peak, active)
+                    lock.unlock()
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                    lock.unlock()
+                }
+            }
+        }
+
+        func release() {
+            lock.lock()
+            if let next = waiters.first {
+                waiters.removeFirst()
+                lock.unlock()
+                next.resume()
+                return
+            }
+            active = max(0, active - 1)
+            lock.unlock()
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            for _ in 0..<30 {
+                group.addTask {
+                    await acquire()
+                    try? await Task.sleep(nanoseconds: 20_000_000)
+                    release()
+                }
+            }
+        }
+        return (peak, 30)
+    }
+
+    static func main() async {
+        let document = HTMLDocument.parse(html)
+        let source = BookSource.placeholder
+        let context = LegadoRuleContext(source: source,
+                                        baseURL: URL(string: "https://example.com/"))
+
+        print("XPath")
+        check("//p[@class='line']/text()",
+              XPathEngine.evaluate("//p[@class='line']/text()", in: document.root)
+                .map(\.textContent).joined(separator: "|"),
+              "第一段|第二段")
+        check("//a/@href",
+              XPathEngine.evaluate("//a/@href", in: document.root)
+                .map(\.textContent).joined(separator: "|"),
+              "/book/1.html|https://example.com/book/2.html")
+        check("//div[@id='content']//p 数量",
+              "\(XPathEngine.evaluate("//div[@id='content']//p", in: document.root).count)",
+              "2")
+        check("/html/body/div[2]/span/text()",
+              XPathEngine.evaluate("/html/body/div[2]/span/text()", in: document.root)
+                .map(\.textContent).joined(separator: "|"),
+              "条目")
+        check("//*[@data-id='42']",
+              XPathEngine.evaluate("//*[@data-id='42']", in: document.root).first?.tag ?? "",
+              "div")
+        check("//div[contains(@class,'special')]/span/text()",
+              XPathEngine.evaluate("//div[contains(@class,'special')]/span/text()", in: document.root)
+                .map(\.textContent).joined(separator: "|"),
+              "条目二")
+        check("//p[last()]",
+              XPathEngine.evaluate("//p[last()]", in: document.root).first?.textContent ?? "",
+              "第二段")
+        check("//p[2]",
+              XPathEngine.evaluate("//p[2]", in: document.root).first?.textContent ?? "",
+              "第二段")
+        check("规则引擎走 XPath：//a/@href",
+              LegadoRuleEngine.values("//a/@href", in: document, context: context)
+                .joined(separator: "|"),
+              "/book/1.html|https://example.com/book/2.html")
+        check("XPath + 正则：//p/text()##第##",
+              LegadoRuleEngine.values("//p/text()##第", in: document, context: context)
+                .joined(separator: "|"),
+              "一段|二段")
+
+        print("jsoup")
+        let jsoupScript = """
+        var doc = org.jsoup.Jsoup.parse(result);
+        var items = doc.select('div.item');
+        var first = doc.selectFirst('a');
+        [items.size(),
+         items.get(1).selectFirst('span.name').text(),
+         first.attr('href'),
+         first.hasAttr('title'),
+         doc.select('#content').attr('class'),
+         doc.select('p').last().text(),
+         doc.selectFirst('div.item').attr('data-id')
+        ].join('|')
+        """
+        let jsoupResult = LegadoJavaScriptEngine.shared
+            .evaluate(jsoupScript, result: html, context: context).first ?? ""
+        check("jsoup 链式调用", jsoupResult, "2|条目二|/book/1.html|true|box main|第二段|42")
+
+        let jsoupText = """
+        var doc = org.jsoup.Jsoup.parse(result);
+        doc.select('div.special span').text()
+        """
+        check("jsoup 后代选择器",
+              LegadoJavaScriptEngine.shared.evaluate(jsoupText, result: html, context: context).first ?? "",
+              "条目二")
+
+        print("选择器细节")
+        check("class.item.1 取第二个",
+              document.select("class.item.1").first?.textContent ?? "",
+              "条目二")
+        check(".item.1 保留类名前缀",
+              document.select(".item.1").first?.textContent ?? "",
+              "条目二")
+        check("&& 多选择器合并",
+              "\(document.selectMerged("p.line&&a").count)",
+              "4")
+        check("&& 合并去重",
+              "\(document.selectMerged("#content p&&p.line").count)",
+              "2")
+
+        print("规则路由")
+        check("CSS 与 XPath 不混淆",
+              "\(LegadoRuleEngine.values("class.item", in: document, context: context).count)",
+              "2")
+        check("JSONPath 过滤",
+              LegadoJSONPath.stringValues("$.list[?(@.kind == 'a')].name",
+                                          in: ["list": [["kind": "a", "name": "命中"], ["kind": "b", "name": "跳过"]]]
+                                          ).joined(),
+              "命中")
+
+        print("书源变量")
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("booksource-vars-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        let store = BookSourceVariableStore(directory: tempDir)
+        store.setVariable("tk-1", key: "token", for: "https://a.com")
+        store.setVariable("b-value", key: "domain", for: "https://b.com")
+        check("写入后可读", store.variable("token", for: "https://a.com") ?? "", "tk-1")
+        check("书源之间隔离", store.variable("token", for: "https://b.com") ?? "", "")
+        check("同名键互不影响", store.variable("domain", for: "https://a.com") ?? "", "")
+        store.removeVariable("token", for: "https://a.com")
+        check("删除变量", store.variable("token", for: "https://a.com") ?? "", "")
+
+        store.setVariable("persist-me", key: "token", for: "https://a.com")
+        store.flush()
+        let reloaded = BookSourceVariableStore(directory: tempDir)
+        check("重启后仍可读（模拟）", reloaded.variable("token", for: "https://a.com") ?? "", "persist-me")
+        check("敏感键识别", "\(BookSourceVariableStore.isSensitive("Cookie"))", "true")
+        try? FileManager.default.removeItem(at: tempDir)
+
+        print("JS 跨上下文变量")
+        let sourceA = BookSource(id: UUID(), name: "源A", group: "", sourceURL: "https://js-a.example",
+                                 type: 0, enabled: true, enabledExplore: true, exploreURL: "",
+                                 searchURL: "", header: "", comment: "", weight: 0,
+                                 lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+                                 rawJSON: Data("{}".utf8))
+        var sourceB = sourceA
+        sourceB = BookSource(id: UUID(), name: "源B", group: "", sourceURL: "https://js-b.example",
+                             type: 0, enabled: true, enabledExplore: true, exploreURL: "",
+                             searchURL: "", header: "", comment: "", weight: 0,
+                             lastUpdateTime: 0, importedAt: Date(), collectionName: nil,
+                             rawJSON: Data("{}".utf8))
+        let ctxA = LegadoRuleContext(source: sourceA, baseURL: URL(string: "https://js-a.example"))
+        let ctxB = LegadoRuleContext(source: sourceB, baseURL: URL(string: "https://js-b.example"))
+        _ = LegadoJavaScriptEngine.shared.evaluate("java.put('token', 'from-js')", result: "", context: ctxA)
+        check("新上下文读到 java.put 的值",
+              LegadoJavaScriptEngine.shared.evaluate("source.getVariable('token')", result: "", context: ctxA).first ?? "",
+              "from-js")
+        check("另一书源读不到",
+              LegadoJavaScriptEngine.shared.evaluate("source.getVariable('token')", result: "", context: ctxB).first ?? "",
+              "")
+        _ = LegadoJavaScriptEngine.shared.evaluate("java.remove('token')", result: "", context: ctxA)
+        check("JS 删除变量",
+              LegadoJavaScriptEngine.shared.evaluate("source.getVariable('token')", result: "", context: ctxA).first ?? "",
+              "")
+
+        print("请求描述")
+        let objectSpec = LegadoRequestSpec.objectSpec(
+            from: #"{"url":"/api/search","method":"POST","body":"kw=1","charset":"gbk"}"#)
+        check("对象型 bookUrl 取地址", objectSpec?.url ?? "", "/api/search")
+        check("对象型 bookUrl 取 method", objectSpec?.method ?? "", "POST")
+        check("对象型 bookUrl 取 body", objectSpec?.body ?? "", "kw=1")
+        check("对象型 bookUrl 取 charset", objectSpec?.charset ?? "", "gbk")
+        let arraySpecs = LegadoRequestSpec.specs(fromJSONArray:
+            #"["https://x/2.html", {"url":"https://x/3.html","method":"POST"}]"#)
+        check("JS 数组分页条数", "\(arraySpecs.count)", "2")
+        check("JS 数组分页 method", arraySpecs.last?.method ?? "", "POST")
+        check("普通字符串不当对象", LegadoRequestSpec.objectSpec(from: "/book/1.html") == nil ? "nil" : "spec", "nil")
+
+        let jsArray = LegadoJavaScriptEngine.shared.evaluate(
+            "[{url:'https://x/1.html'},{url:'https://x/2.html',method:'POST'}]",
+            result: "", context: context)
+        check("JS 返回对象数组序列化", jsArray.joined(separator: "|"), #"{"url":"https://x/1.html"}|{"url":"https://x/2.html","method":"POST"}"#)
+
+        print("JS 全局注入")
+        var ctxWithKey = LegadoRuleContext(source: source, baseURL: URL(string: "https://example.com/"))
+        ctxWithKey.variables = ["key": "斗罗", "page": "2"]
+        check("key 作为全局变量可见",
+              LegadoJavaScriptEngine.shared.evaluate("key + '/' + page", result: "", context: ctxWithKey).first ?? "",
+              "斗罗/2")
+        check("JS 里可拼出搜索地址",
+              LegadoJavaScriptEngine.shared.evaluate("'/s?q=' + encodeURIComponent(key)", result: "", context: ctxWithKey).first ?? "",
+              "/s?q=%E6%96%97%E7%BD%97")
+
+        print("Cookie 挑战页")
+        let challenge = """
+        <html><body><script>(function(){var d=new Date();var t=(882654).toString(36)+"_"+(1583867302136).toString(36);document.cookie="__cn_v="+t+"; expires=x; path=/";if(document.cookie.indexOf("__cn_v=")!==-1){location.reload();}else{document.body.innerHTML="no";}})();</script></body></html>
+        """
+        check("识别挑战页", "\(BookSourceNetwork.isCookieChallenge(challenge))", "true")
+        let cookies = BookSourceNetwork.solveCookieChallenge(challenge, url: URL(string: "https://ixdzs8.com/new/")!)
+        check("解出 cookie 名", cookies?.keys.first ?? "", "__cn_v")
+        check("cookie 值非空", (cookies?["__cn_v"]?.isEmpty == false) ? "yes" : "no", "yes")
+        check("普通页面不误判", "\(BookSourceNetwork.isCookieChallenge("<html><body>正文</body></html>"))", "false")
+
+
+        print("目录规则兼容（M13）")
+        // 搬山人：`li[class~=volume_chapter] a&&ul[class~=chapter_list] a`
+        let tocHTML = """
+        <html><body>
+          <div class="volume_box">
+            <ul class="chapter_list">
+              <li><div><a href="/novel/a/1">第1章 开学</a></div></li>
+              <li><div><a href="/novel/a/2">第2章 厕所激战</a></div></li>
+              <li><div><a href="/novel/a/3">第3章 觉醒</a></div></li>
+            </ul>
+          </div>
+          <ul class="chapter_list_extra"><li><a href="/x/9">不该命中</a></li></ul>
+        </body></html>
+        """
+        let tocDoc = HTMLDocument.parse(tocHTML)
+        check("属性选择器 ~= 生效",
+              "\(tocDoc.select("ul[class~=chapter_list] a").count)", "3")
+        check("&& 合并后仍为 3 章",
+              "\(tocDoc.selectMerged("li[class~=volume_chapter] a&&ul[class~=chapter_list] a").count)", "3")
+
+        // 版主：chapterList 落在 <a> 上，chapterName 再写 `a@text`，需要命中节点自身。
+        let anchor = tocDoc.select("ul[class~=chapter_list] a").first!
+        check("逐项规则命中节点自身",
+              LegadoRuleEngine.values("a@text", in: [anchor], context: context).first ?? "",
+              "第1章 开学")
+        check("逐项规则仍可取属性",
+              LegadoRuleEngine.values("a@href", in: [anchor], context: context).first ?? "",
+              "/novel/a/1")
+
+        // 壹二：`class.box_con@tag.dd!0:1:2:3` 连续排除多个非章节项。
+        let ddHTML = """
+        <div class="box_con"><dl>
+          <dt>《星沉战史》最新章节</dt>
+          <dd><a href="/0">最新章节导航</a></dd>
+          <dd><a href="/1">第1章 起</a></dd>
+          <dd><a href="/2">第2章 承</a></dd>
+          <dd><a href="/3">第3章 转</a></dd>
+        </dl></div>
+        """
+        let ddDoc = HTMLDocument.parse(ddHTML)
+        check("多索引排除 !0:1",
+              "\(ddDoc.select("class.box_con@tag.dd!0:1").count)", "2")
+        check("多索引排除后的首项",
+              ddDoc.select("class.box_con@tag.dd!0:1").first?.textContent ?? "", "第2章 承")
+
+        print("目录请求模板（M13）")
+        let dummySource = BookSource.placeholder
+        let svc = BookSourceService.shared
+        let putRule = #"https://h/api/chapter?bookId={{$.bookId}}@put:{bid:$.bookId},{"headers":{"Referer":"https://h"}}"#
+        let putTarget = svc.tocRequestTarget(putRule,
+                                             jsonRoot: ["bookId": "7788"],
+                                             document: HTMLDocument.parse("<html></html>"),
+                                             context: LegadoRuleContext(source: dummySource,
+                                                                        baseURL: URL(string: "https://h")))
+        check("@put 段被摘除", putTarget.contains("@put:") ? "有" : "无", "无")
+        check("模板参数展开", putTarget.contains("bookId=7788") ? "是" : "否", "是")
+        check("请求选项保留", putTarget.contains(#""headers""#) ? "是" : "否", "是")
+        check("@put 写入书源变量",
+              BookSourceVariableStore.shared.variable("bid", for: dummySource.sourceURL) ?? "", "7788")
+
+        let chapter = svc.makeChapter(fromJSON: ["serialName": "第12章 夜行", "serialID": 998],
+                                      nameRule: "$.serialName",
+                                      urlRule: #"https://novel/api/read,{"method":"POST","body":"{\"seq\":[{{$.serialID}}]}"}"#,
+                                      context: LegadoRuleContext(source: dummySource,
+                                                                 baseURL: URL(string: "https://h/catalog?bookId=1")),
+                                      base: URL(string: "https://h/catalog?bookId=1")!)
+        check("JSON 目录取章名", chapter?.name ?? "", "第12章 夜行")
+        check("逐章地址去掉选项", chapter?.url ?? "", "https://novel/api/read")
+        check("逐章请求保留 POST", chapter?.requestSpec?.method ?? "", "POST")
+        check("逐章请求 body 已展开",
+              chapter?.requestSpec?.body?.contains("998") == true ? "是" : "否", "是")
+
+        let plainChapter = svc.makeChapter(fromJSON: ["title": "第1章", "url": "/read/1.html"],
+                                           nameRule: "title", urlRule: "url",
+                                           context: LegadoRuleContext(source: dummySource,
+                                                                      baseURL: URL(string: "https://h/book/")),
+                                           base: URL(string: "https://h/book/")!)
+        check("普通章节不携带请求对象",
+              plainChapter?.requestSpec == nil ? "nil" : "spec", "nil")
+        check("相对章节地址补全",
+              plainChapter?.url ?? "", "https://h/read/1.html")
+
+        check("目录失败原因可区分",
+              [TocIssue.requestFailed.label, TocIssue.emptyList.label, TocIssue.fieldMapping.label].joined(separator: "/"),
+              "目录请求失败/目录节点 0 个/命中节点但字段为空")
+
+
+        print("JSON 请求体与模板表达式（M13）")
+        let objectBody = LegadoRequestSpec.parse(#"https://a/api,{"method":"POST","body":{"a":1,"b":[2]},"headers":{"X":"1"}}"#)
+        check("对象型 body 序列化为 JSON",
+              objectBody.body ?? "", #"{"a":1,"b":[2]}"#)
+        check("对象型 body 的 method", objectBody.method, "POST")
+        check("对象型 body 的 headers", objectBody.headers["X"] ?? "", "1")
+
+        let joined = LegadoRuleEngine.expandTemplates(
+            "<p>{{$.data.Content}}</p>",
+            item: ["data": ["Content": ["第一段", "第二段"]]],
+            document: nil,
+            context: context)
+        check("模板数组按段落拼接", joined ?? "", "<p>第一段\n第二段</p>")
+        check("baseUrl.match 捕获组",
+              LegadoRuleEngine.baseURLExpression(#"baseUrl.match(/bookId=(\d+)/)[1]"#,
+                                                 base: "https://h/catalog?bookId=7788") ?? "",
+              "7788")
+        check("baseUrl 原样",
+              LegadoRuleEngine.baseURLExpression("baseUrl", base: "https://h/a") ?? "",
+              "https://h/a")
+        check("非 baseUrl 表达式不走快速路径",
+              LegadoRuleEngine.baseURLExpression("book.name", base: "https://h") == nil ? "nil" : "value",
+              "nil")
+
+        check("HTML 片段规则取文本",
+              LegadoRuleEngine.values("<p>{{$.t}}</p>",
+                                      in: HTMLDocument.parse("<html></html>"),
+                                      context: context,
+                                      item: ["t": "正文片段"]).first ?? "",
+              "正文片段")
+
+        // 版主：详情页有两组 `.list`（最新章节 / 完整章节列表），规则取第二组。
+        let bzHTML = """
+        <div class="list"><ul><li><a href="/a/1">【书】31-32</a></li></ul></div>
+        <div class="list"><ul>
+          <li><a href="/b/1">【书】1-2</a></li>
+          <li><a href="/b/2">【书】3-4</a></li>
+        </ul></div>
+        """
+        let bzDoc = HTMLDocument.parse(bzHTML)
+        let bzNodes = bzDoc.select(".list.1@li@a")
+        check("第二组 .list 取到 2 章", "\(bzNodes.count)", "2")
+        check("章节名去卷名前缀",
+              bzNodes.first.flatMap { LegadoRuleEngine.values("a@text##【.*?】", in: [$0], context: context).first } ?? "",
+              "1-2")
+        check("章节地址取 href",
+              bzNodes.first.flatMap { LegadoRuleEngine.values("a@href", in: [$0], context: context).first } ?? "",
+              "/b/1")
+
+
+        print("远程书籍适配（M14）")
+        let linkA = RemoteBookLink(sourceID: UUID(),
+                                   sourceURL: "https://a.example",
+                                   sourceName: "源A",
+                                   bookURL: "https://a.example/book/1",
+                                   bookName: "同名书",
+                                   author: "作者甲")
+        let decoded = RemoteBookLink.decode(linkA.encoded())
+        check("链接可编码解码", decoded?.bookURL ?? "", "https://a.example/book/1")
+        check("书架去重键含书源", linkA.shelfKey, "https://a.example#https://a.example/book/1")
+
+        let getChapter = RemoteChapter(name: "第1章 起", url: "https://a.example/read/1")
+        var postChapter = RemoteChapter(name: "第2章 承", url: "https://a.example/api/read")
+        postChapter.requestSpec = LegadoRequestSpec(url: "https://a.example/api/read",
+                                                    method: "POST",
+                                                    body: #"{"seq":[2]}"#,
+                                                    headers: ["Q-GUID": "x"])
+        let mapped = RemoteChapterMapper.chapters(from: [getChapter, postChapter])
+        check("章节索引连续", mapped.map { "\($0.index)" }.joined(separator: ","), "0,1")
+        check("章节标题映射", mapped.map(\.title).joined(separator: "|"), "第1章 起|第2章 承")
+        check("章节 URL 保留", mapped[1].href ?? "", "https://a.example/api/read")
+        check("章节 ID 不塌成同一条",
+              getChapter.id == postChapter.id ? "相同" : "不同", "不同")
+        check("章节 ID 含请求体",
+              postChapter.id.contains("seq") ? "是" : "否", "是")
+
+        check("按章节 ID 恢复位置",
+              "\(ChapterLocator.index(preferredKey: postChapter.id, storedIndex: 0, chapterKeys: [getChapter.id, postChapter.id]))",
+              "1")
+        check("ID 不存在时退回索引",
+              "\(ChapterLocator.index(preferredKey: "已删除的章节", storedIndex: 1, chapterKeys: [getChapter.id, postChapter.id]))",
+              "1")
+        check("索引越界收敛",
+              "\(ChapterLocator.index(preferredKey: nil, storedIndex: 9, chapterKeys: [getChapter.id]))",
+              "0")
+        check("空目录返回 0",
+              "\(ChapterLocator.index(preferredKey: "x", storedIndex: 3, chapterKeys: []))",
+              "0")
+        check("正文归一化",
+              RemoteChapterMapper.normalize("第一段\r\n\r\n第二段\u{3000}结束"),
+              "第一段\n第二段  结束")
+
+        // 缓存键必须区分书源与书籍，否则不同书的同名字段会互相覆盖。
+        let linkB = RemoteBookLink(sourceID: UUID(), sourceURL: "https://b.example",
+                                   sourceName: "源B", bookURL: "https://b.example/book/1",
+                                   bookName: "同名书")
+        check("不同书源键不同",
+              RemoteChapterCache.cacheKey(chapter: getChapter, link: linkA)
+                == RemoteChapterCache.cacheKey(chapter: getChapter, link: linkB) ? "相同" : "不同",
+              "不同")
+        let linkA2 = RemoteBookLink(sourceID: linkA.sourceID, sourceURL: linkA.sourceURL,
+                                    sourceName: linkA.sourceName,
+                                    bookURL: "https://a.example/book/2", bookName: "另一本")
+        check("不同书籍键不同",
+              RemoteChapterCache.cacheKey(chapter: getChapter, link: linkA)
+                == RemoteChapterCache.cacheKey(chapter: getChapter, link: linkA2) ? "相同" : "不同",
+              "不同")
+
+        let toc = RemoteBookDetail(name: "同名书", author: "作者甲", kind: "", intro: "",
+                                   coverURL: "", lastChapter: "",
+                                   chapters: [getChapter, postChapter])
+        let remoteDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("remote-cache-\(UUID().uuidString)", isDirectory: true)
+        let provider = FakeProvider(toc: toc, texts: [getChapter.id: "第一段\n第二段",
+                                                      postChapter.id: "第二章正文"])
+        let cache = RemoteChapterCache(provider: provider, directory: remoteDir)
+
+        do {
+                let text = try await cache.text(for: postChapter, link: linkA)
+                check("缓存读到正文", text, "第二章正文")
+                let received = provider.calls.last
+                check("逐章 POST 请求被完整保留", received?.requestSpec?.method ?? "", "POST")
+                check("逐章请求 body 保留",
+                      received?.requestSpec?.body?.contains("seq") == true ? "是" : "否", "是")
+                check("逐章请求 headers 保留",
+                      received?.requestSpec?.headers["Q-GUID"] ?? "", "x")
+
+                let again = try await cache.text(for: postChapter, link: linkA)
+                check("二次读取命中缓存", again, "第二章正文")
+                check("同一章只请求一次", "\(provider.calls.count)", "1")
+
+                // 并发请求同一章：应合并成一次。
+                let chapter2 = RemoteChapter(name: "第3章", url: "https://a.example/read/3")
+                provider.texts[chapter2.id] = "第三章正文"
+                provider.delayNanoseconds = 120_000_000
+                async let r1 = cache.text(for: chapter2, link: linkA)
+                async let r2 = cache.text(for: chapter2, link: linkA)
+                async let r3 = cache.text(for: chapter2, link: linkA)
+                let values = try await [r1, r2, r3]
+                check("并发请求合并", "\(values.count)", "3")
+                check("并发只发一次请求", "\(provider.calls.filter { $0.id == chapter2.id }.count)", "1")
+
+                // 失败不落盘：第一次抛错，第二次重试成功。
+                let flaky = RemoteChapter(name: "第4章", url: "https://a.example/read/4")
+                provider.texts[flaky.id] = "重试后的正文"
+                provider.failOnce.insert(flaky.id)
+                var firstFailed = false
+                do { _ = try await cache.text(for: flaky, link: linkA) } catch { firstFailed = true }
+                check("首次失败会抛出", firstFailed ? "是" : "否", "是")
+                let retried = try? await cache.text(for: flaky, link: linkA)
+                check("失败后重试成功", retried ?? "", "重试后的正文")
+
+                // 空正文不缓存：再读仍会请求。
+                let blank = RemoteChapter(name: "第5章", url: "https://a.example/read/5")
+                _ = try? await cache.text(for: blank, link: linkA)
+                _ = try? await cache.text(for: blank, link: linkA)
+                check("空正文不落盘", "\(provider.calls.filter { $0.id == blank.id }.count)", "2")
+
+                // 磁盘缓存：新实例（模拟重启）不再请求站点。
+                _ = try? await cache.text(for: getChapter, link: linkA)
+                let cache2 = RemoteChapterCache(provider: provider, directory: remoteDir)
+                let before = provider.calls.count
+                let fromDisk = try? await cache2.text(for: getChapter, link: linkA)
+                check("重启后命中磁盘缓存", fromDisk ?? "", "第一段\n第二段")
+                check("磁盘命中不发请求", "\(provider.calls.count - before)", "0")
+
+                let cache3 = RemoteChapterCache(provider: provider, directory: remoteDir)
+                await cache.removeCache(link: linkA)
+                let afterClear = provider.calls.count
+                _ = try? await cache3.text(for: getChapter, link: linkA)
+                check("删书清缓存后会重新请求",
+                      "\(provider.calls.count - afterClear)", "1")
+        } catch {
+            check("缓存流程异常", "\(error)", "")
+        }
+        try? FileManager.default.removeItem(at: remoteDir)
+
+
+        print("书源管理（M15-A）")
+
+        func sampleRaw(name: String, url: String,
+                       search: String = "https://demo.example/search?q={{key}}") -> Data {
+            let dict: [String: Any] = [
+                "bookSourceName": name,
+                "bookSourceUrl": url,
+                "bookSourceGroup": "测试组",
+                "searchUrl": search,
+                "ruleSearch": ["bookList": "class.book@tag.li", "name": "tag.a@text"],
+                "ruleBookInfo": ["name": "tag.h1@text"],
+                "ruleToc": ["chapterList": "id.list@tag.a"],
+                "ruleContent": ["content": "id.content@html"],
+                "header": "{\"User-Agent\":\"UA-Test\"}",
+                "jsLib": "function sign(a){return a}"
+            ]
+            return (try? JSONSerialization.data(withJSONObject: dict)) ?? Data()
+        }
+
+        func sampleSource(name: String, url: String, enabled: Bool = true) -> BookSource {
+            BookSource(id: UUID(), name: name, group: "测试组", sourceURL: url, type: 0,
+                       enabled: enabled, enabledExplore: true, exploreURL: "",
+                       searchURL: "https://demo.example/search?q={{key}}", header: "",
+                       comment: "", weight: 0, lastUpdateTime: 0, importedAt: Date(),
+                       collectionName: nil, rawJSON: sampleRaw(name: name, url: url))
+        }
+
+        // 无效 JSON 与缺字段必须在解析阶段就被拦下，且不影响同批其他条目。
+        do {
+            _ = try BookSourceParser.parse(data: Data("这不是 JSON".utf8), origin: "bad.json")
+            check("无效 JSON 被拒绝", "没有报错", "应报错")
+        } catch {
+            checkContains("无效 JSON 给出原因", error.localizedDescription, "JSON")
+        }
+        do {
+            _ = try BookSourceParser.parse(
+                data: Data(#"[{"bookSourceUrl":"https://x.example"}]"#.utf8), origin: "broken.json")
+            check("缺少 bookSourceName 被判无效", "没有报错", "应报错")
+        } catch {
+            checkContains("缺少 bookSourceName 给出原因", error.localizedDescription, "书源")
+        }
+
+        let mixed = try? BookSourceParser.parse(data: Data("""
+        [{"bookSourceName":"可用源","bookSourceUrl":"https://ok.example"},
+         {"bookSourceUrl":"https://no-name.example"}]
+        """.utf8), origin: "mixed.json")
+        check("无效条目不拖垮整批", "\(mixed?.sources.count ?? 0)", "2")
+        check("无效条目数量可统计", "\(mixed?.sources.filter { !$0.isUsable }.count ?? 0)", "1")
+
+        let baseline = sampleSource(name: "基线源", url: "https://base.example")
+        let second = sampleSource(name: "第二源", url: "https://second.example")
+
+        let storeDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bs-store-\(UUID().uuidString)", isDirectory: true)
+        let otherDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bs-store-\(UUID().uuidString)", isDirectory: true)
+
+        await MainActor.run {
+            let store = BookSourceStore(directory: storeDir)
+
+            let single = store.apply(candidates: [baseline], policy: .skip)
+            check("单条导入", single.summary, "新增 1。")
+            check("落库后数量", "\(store.sources.count)", "1")
+
+            let batch = store.apply(candidates: [second, sampleSource(name: "第三源", url: "https://third.example")],
+                                    policy: .skip)
+            check("批量导入", batch.summary, "新增 2。")
+
+            // 同址不同名，仍算重复：去重键以地址为准。
+            let clash = sampleSource(name: "改了名的同址源", url: "https://base.example")
+            let planSkip = BookSourceMaintenance.plan(candidates: [clash], existing: store.sources)
+            check("同址即重复", "\(planSkip.duplicates.count)", "1")
+            check("重复不进入新增", "\(planSkip.fresh.count)", "0")
+
+            let skipOutcome = store.apply(candidates: [clash], policy: .skip)
+            check("跳过重复不新增", skipOutcome.summary, "跳过重复 1。")
+            check("跳过重复不改原书源", store.source(id: baseline.id)?.name ?? "", "基线源")
+
+            let originalID = baseline.id
+            let overwriteOutcome = store.apply(candidates: [clash], policy: .overwrite)
+            check("覆盖重复计数", overwriteOutcome.summary, "覆盖 1。")
+            check("覆盖保留书源标识", "\(store.source(id: originalID) != nil)", "true")
+            check("覆盖更新名称", store.source(id: originalID)?.name ?? "", "改了名的同址源")
+            check("覆盖不增加数量", "\(store.sources.count)", "3")
+
+            // 启用状态需要真正影响候选集合。
+            store.setEnabled(false, for: originalID)
+            check("停用后不在启用集合", "\(store.enabledSources.contains { $0.id == originalID })", "false")
+            let disabledSource = store.source(id: originalID)
+            check("停用源不进搜索候选",
+                  "\(disabledSource.map { BookSourceMaintenance.canSearch($0) } ?? true)", "false")
+            store.setEnabled(true, for: originalID)
+            check("重新启用回到候选", "\(store.enabledSources.contains { $0.id == originalID })", "true")
+
+            // 编辑校验：重名地址必须拒绝，纯校验不能改动数据。
+            let beforeJSON = store.source(id: originalID)?.rawJSON
+            let clashError = BookSourceMaintenance.editValidation(name: "另一源改名",
+                                                                 url: "https://second.example",
+                                                                 existing: store.sources,
+                                                                 originalID: originalID)
+            check("编辑撞地址被拒绝", clashError == nil ? "nil" : "有原因", "有原因")
+            check("编辑校验不改原数据",
+                  "\(store.source(id: originalID)?.rawJSON == beforeJSON)", "true")
+            let legalEdit = BookSourceMaintenance.editValidation(name: "合法名",
+                                                                 url: "https://base.example/2",
+                                                                 existing: store.sources,
+                                                                 originalID: originalID)
+            check("合法编辑通过校验", legalEdit == nil ? "nil" : legalEdit!, "nil")
+
+            var edited = store.source(id: originalID)!
+            let oldURL = edited.sourceURL
+            edited.name = "编辑后的源"
+            edited.sourceURL = "https://base.example/2"
+            store.update(edited)
+            check("编辑保存生效", store.source(id: originalID)?.name ?? "", "编辑后的源")
+            check("编辑后地址更新", store.source(id: originalID)?.sourceURL ?? "", "https://base.example/2")
+
+            // 旧地址的书架链接必须靠 URL 兜底找不到时给出「书源已删除」，新地址能找到。
+            let staleLink = RemoteBookLink(sourceID: UUID(), sourceURL: oldURL,
+                                           sourceName: "基线源", bookURL: "https://base.example/book/1",
+                                           bookName: "书")
+            check("旧地址失效可识别", staleLink.source(in: store.sources) == nil ? "nil" : "found", "nil")
+            let freshLink = RemoteBookLink(sourceID: UUID(), sourceURL: "https://base.example/2",
+                                           sourceName: "编辑后的源", bookURL: "https://base.example/book/1",
+                                           bookName: "书")
+            check("改了 ID 也能按地址找回", freshLink.source(in: store.sources)?.name ?? "", "编辑后的源")
+            let lostKey = "https://x#第3章"
+            let lostIndex = ChapterLocator.index(preferredKey: lostKey, storedIndex: 0, chapterKeys: [lostKey])
+            check("失联书源保留章节进度键", "\(lostIndex)", "0")
+
+            // 变量按书源隔离，删除只清自己的。
+            let currentURL = store.source(id: originalID)?.sourceURL ?? baseline.sourceURL
+            BookSourceVariableStore.shared.setVariable("token-A", key: "token", for: currentURL)
+            BookSourceVariableStore.shared.setVariable("token-B", key: "token", for: second.sourceURL)
+            store.delete(id: originalID)
+            check("删除书源", "\(store.sources.contains { $0.id == originalID })", "false")
+            check("删除清理本书源变量",
+                  BookSourceVariableStore.shared.variable("token", for: currentURL) ?? "nil", "nil")
+            check("删除不动其他书源变量",
+                  BookSourceVariableStore.shared.variable("token", for: second.sourceURL) ?? "", "token-B")
+            check("删除后其余书源仍在", "\(store.sources.count)", "2")
+
+            // 导出：完整保留规则与 JS，且不写运行期变量。
+            let exportTargets = store.sources
+            let data = (try? BookSourceMaintenance.exportData(sources: exportTargets)) ?? Data()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            checkContains("导出包含搜索规则", text, "bookList")
+            checkContains("导出包含 JS", text, "function sign")
+            checkContains("导出包含请求头", text, "UA-Test")
+            check("导出不含运行期变量", text.contains("token-B") ? "含" : "不含", "不含")
+            let exported = try? BookSourceParser.parse(data: data, origin: "export.json")
+            check("导出可重新导入", "\(exported?.sources.filter(\.isUsable).count ?? 0)", "2")
+            check("单条导出文件名",
+                  BookSourceMaintenance.exportFilename(sources: [store.sources[0]]).hasSuffix(".json") ? "ok" : "bad",
+                  "ok")
+
+            // 删除提示必须说明书架书籍与进度保留。
+            let message = BookSourceMaintenance.deletionMessage(for: second, remoteBookCount: 2)
+            checkContains("删除提示说明书籍保留", message, "书架里有 2 本")
+            checkContains("删除提示说明进度不变", message, "阅读进度不变")
+
+            // 能力概览：只有 searchUrl、没有 ruleSearch 也算可搜索。
+            let urlOnly = sampleSource(name: "仅地址源", url: "https://url-only.example")
+            check("有 searchUrl 即可搜索",
+                  "\(BookSourceMaintenance.canSearch(urlOnly))", "true")
+            let noSearchRaw = (try? JSONSerialization.data(withJSONObject:
+                ["bookSourceName": "无搜索", "bookSourceUrl": "https://none.example"])) ?? Data()
+            let noSearch = BookSource(id: UUID(), name: "无搜索", group: "", sourceURL: "https://none.example",
+                                      type: 0, enabled: true, enabledExplore: false, exploreURL: "",
+                                      searchURL: "", header: "", comment: "", weight: 0, lastUpdateTime: 0,
+                                      importedAt: Date(), collectionName: nil, rawJSON: noSearchRaw)
+            check("无搜索规则不参与搜索",
+                  "\(BookSourceMaintenance.canSearch(noSearch))", "false")
+            check("详情/目录/正文能力识别",
+                  "\(BookSourceMaintenance.capabilities(of: urlOnly).hasBookInfo)"
+                  + "\(BookSourceMaintenance.capabilities(of: urlOnly).hasToc)"
+                  + "\(BookSourceMaintenance.capabilities(of: urlOnly).hasContent)", "truetruetrue")
+
+            // 换一个实例读同一个目录，验证启用状态真的落盘。
+            store.flush()
+            let reloaded = BookSourceStore(directory: storeDir)
+            let reloadedSecond = reloaded.sources.first { $0.sourceURL == "https://second.example" }
+            check("换实例仍读到书源", "\(reloaded.sources.count)", "2")
+            check("启用状态持久化", "\(reloadedSecond?.enabled ?? false)", "true")
+        }
+
+        try? FileManager.default.removeItem(at: storeDir)
+        try? FileManager.default.removeItem(at: otherDir)
+
+
+        print("多书源搜索（M15-B）")
+
+        func makeBook(_ name: String, author: String, url: String,
+                      source: BookSource, intro: String = "") -> RemoteBook {
+            RemoteBook(sourceID: source.id, name: name, author: author, kind: "",
+                       intro: intro, coverURL: "", bookURL: url, lastChapter: "")
+        }
+
+        let searchA = sampleSource(name: "搜索源A", url: "https://search-a.example")
+        let searchB = sampleSource(name: "搜索源B", url: "https://search-b.example")
+        let noRuleRaw = (try? JSONSerialization.data(withJSONObject:
+            ["bookSourceName": "无搜索源", "bookSourceUrl": "https://search-none.example"])) ?? Data()
+        let noRule = BookSource(id: UUID(), name: "无搜索源", group: "",
+                                sourceURL: "https://search-none.example", type: 0,
+                                enabled: true, enabledExplore: false, exploreURL: "",
+                                searchURL: "", header: "", comment: "", weight: 0,
+                                lastUpdateTime: 0, importedAt: Date(),
+                                collectionName: nil, rawJSON: noRuleRaw)
+        var disabled = sampleSource(name: "停用源", url: "https://search-off.example")
+        disabled.enabled = false
+
+        // 候选筛选：停用、无搜索规则都不参与。
+        let candidates = MultiSourceSearchEngine.candidates(from: [searchA, disabled, noRule])
+        check("候选只含启用且可搜索的书源", "\(candidates.count)", "1")
+        check("候选保留启用书源", candidates.first?.name ?? "", "搜索源A")
+
+        // 并发上限：5 个书源、上限 2，峰值不能超过 2。
+        let tracker = SearchConcurrencyTracker()
+        let many = (1...5).map { sampleSource(name: "并发源\($0)", url: "https://concurrent-\($0).example") }
+        let concurrentSummary = await MultiSourceSearchEngine.run(
+            keyword: "测试",
+            sources: many,
+            maxConcurrent: 2,
+            searcher: { source, _ in
+                await tracker.begin()
+                try? await Task.sleep(nanoseconds: 60_000_000)
+                await tracker.end()
+                return [RemoteBook(sourceID: source.id, name: "结果", author: "作者",
+                                   kind: "", intro: "", coverURL: "",
+                                   bookURL: "https://concurrent.example/book/1", lastChapter: "")]
+            })
+        let peak = await tracker.peak
+        check("五源全部执行", "\(concurrentSummary.results.count)", "5")
+        check("并发峰值不超过上限", peak <= 2 ? "ok" : "峰值 \(peak)", "ok")
+
+        // 单源失败隔离：一个 DNS 失败，其余照常返回。
+        let isolated = await MultiSourceSearchEngine.run(
+            keyword: "失败隔离",
+            sources: [searchA, searchB],
+            maxConcurrent: 2,
+            searcher: { source, _ in
+                if source.id == searchA.id { throw URLError(.cannotFindHost) }
+                return [RemoteBook(sourceID: source.id, name: "正常结果", author: "作者",
+                                   kind: "", intro: "", coverURL: "",
+                                   bookURL: "https://search-b.example/book/1", lastChapter: "")]
+            })
+        check("失败不影响其他书源", "\(isolated.succeeded)/\(isolated.failed)", "1/1")
+        let dnsFailure = isolated.results.first { $0.sourceURL == searchA.sourceURL }?.failure
+        check("DNS 失败单独归因", dnsFailure?.label ?? "", "域名解析失败")
+
+        // 空结果与规则失败不能混为一谈。
+        let emptyRun = await MultiSourceSearchEngine.run(
+            keyword: "空",
+            sources: [searchA, searchB],
+            searcher: { source, _ in
+                if source.id == searchA.id { throw BookSourceServiceError.emptyResult }
+                throw BookSourceServiceError.ruleFailed("bookList 为空")
+            })
+        let emptyLabel = emptyRun.results.first { $0.sourceURL == searchA.sourceURL }?.failure?.label ?? ""
+        let ruleLabel = emptyRun.results.first { $0.sourceURL == searchB.sourceURL }?.failure?.label ?? ""
+        check("空结果归因为「没有搜索结果」", emptyLabel, "没有搜索结果")
+        check("规则失败单独归因", ruleLabel, "搜索规则执行失败")
+        check("全部失败可识别", "\(emptyRun.allFailed)", "true")
+
+        // 取消：父任务取消后应尽快返回，未完成的书源计为取消。
+        let slowSources = (1...4).map { sampleSource(name: "慢源\($0)", url: "https://slow-\($0).example") }
+        let cancelTask = Task {
+            await MultiSourceSearchEngine.run(
+                keyword: "取消",
+                sources: slowSources,
+                maxConcurrent: 4,
+                searcher: { source, _ in
+                    try await Task.sleep(nanoseconds: 2_000_000_000)
+                    return [RemoteBook(sourceID: source.id, name: "迟到结果", author: "",
+                                       kind: "", intro: "", coverURL: "",
+                                       bookURL: "https://slow.example/1", lastChapter: "")]
+                })
+        }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        let cancelStart = Date()
+        cancelTask.cancel()
+        let cancelledSummary = await cancelTask.value
+        let cancelCost = Date().timeIntervalSince(cancelStart)
+        check("取消后快速返回", cancelCost < 1.5 ? "ok" : "耗时 \(cancelCost)", "ok")
+        check("取消有记录", cancelledSummary.cancelled > 0 ? "有" : "无", "有")
+
+        // 去重：只看「同一书源 + 同一书籍地址」。
+        let resultA = RemoteSearchSourceResult(
+            sourceID: searchA.id, sourceURL: searchA.sourceURL, sourceName: searchA.name,
+            hits: [makeBook("同名书", author: "作者甲", url: "https://a.example/1", source: searchA),
+                   makeBook("同名书", author: "作者甲", url: "https://a.example/1", source: searchA),
+                   makeBook("同名书", author: "作者乙", url: "https://a.example/2", source: searchA),
+                   makeBook("另一本书", author: "作者甲", url: "https://a.example/3", source: searchA)],
+            failure: nil, errorText: nil, duration: 0.1)
+        let resultB = RemoteSearchSourceResult(
+            sourceID: searchB.id, sourceURL: searchB.sourceURL, sourceName: searchB.name,
+            hits: [makeBook("同名书", author: "作者甲", url: "https://b.example/1", source: searchB)],
+            failure: nil, errorText: nil, duration: 0.2)
+        let mergedHits = MultiSourceSearchEngine.hits(from: [resultA, resultB])
+        check("同源同址去重", "\(mergedHits.count)", "4")
+        check("不同来源同名书各自保留",
+              "\(mergedHits.filter { $0.book.name == "同名书" && $0.book.author == "作者甲" }.count)", "2")
+        check("同名不同作者不合并",
+              "\(mergedHits.filter { $0.book.author == "作者乙" }.count)", "1")
+        check("同作者不同作品不合并",
+              "\(mergedHits.filter { $0.book.author == "作者甲" }.count)", "3")
+        check("结果保留来源名称",
+              mergedHits.first { $0.sourceURL == searchB.sourceURL }?.sourceName ?? "", "搜索源B")
+        check("结果 ID 带来源",
+              mergedHits.first?.id.hasPrefix("https://search-a.example#") ?? false ? "ok" : "bad", "ok")
+
+        // 详情请求必须沿用结果携带的来源与请求对象。
+        var specBook = makeBook("POST 书", author: "作者", url: "https://a.example/api/book", source: searchA)
+        specBook.requestSpec = LegadoRequestSpec(url: "https://a.example/api/book",
+                                                 method: "POST",
+                                                 body: #"{"id":42}"#,
+                                                 headers: ["X-Token": "t"])
+        let specHit = RemoteSearchHit(book: specBook, sourceID: searchA.id,
+                                      sourceURL: searchA.sourceURL, sourceName: searchA.name)
+        let specLink = RemoteBookLink(book: specHit.book, source: searchA)
+        check("详情链接保留来源地址", specLink.sourceURL, "https://search-a.example")
+        check("详情链接保留书籍地址", specLink.bookURL, "https://a.example/api/book")
+        check("requestSpec 方法传递", specLink.requestSpec?.method ?? "", "POST")
+        check("requestSpec body 传递", specLink.requestSpec?.body ?? "", #"{"id":42}"#)
+        check("requestSpec headers 传递", specLink.requestSpec?.headers["X-Token"] ?? "", "t")
+        check("来源可按 ID 找回", specLink.source(in: [searchA, searchB])?.name ?? "", "搜索源A")
+
+        // 入架去重键：同源同书相同，不同来源同名书不同。
+        let linkA1 = RemoteBookLink(book: makeBook("同名书", author: "作者甲",
+                                                   url: "https://shared.example/book/1", source: searchA),
+                                    source: searchA)
+        let linkARepeat = RemoteBookLink(book: makeBook("同名书", author: "作者甲",
+                                                        url: "https://shared.example/book/1", source: searchA),
+                                         source: searchA)
+        let linkBOther = RemoteBookLink(book: makeBook("同名书", author: "作者甲",
+                                                       url: "https://shared.example/book/1", source: searchB),
+                                        source: searchB)
+        check("同源同书入架键相同",
+              linkA1.shelfKey == linkARepeat.shelfKey ? "same" : "diff", "same")
+        check("不同来源入架键不同",
+              linkA1.shelfKey == linkBOther.shelfKey ? "same" : "diff", "diff")
+
+        // 竞态：慢搜索未完成时发起新搜索，旧结果不能覆盖新结果。
+        let vm = await MainActor.run {
+            MultiSourceSearchViewModel(searcher: { source, keyword in
+                let slow = keyword == "慢"
+                try await Task.sleep(nanoseconds: slow ? 400_000_000 : 40_000_000)
+                return [RemoteBook(sourceID: source.id, name: "结果-" + keyword, author: "作者",
+                                   kind: "", intro: "", coverURL: "",
+                                   bookURL: "https://race.example/" + keyword, lastChapter: "")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run {
+            vm.keyword = "慢"
+            vm.search(sources: [searchA])
+        }
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        await MainActor.run {
+            vm.keyword = "快"
+            vm.search(sources: [searchA])
+        }
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        let raceNames = await MainActor.run { vm.hits.map { $0.book.name } }
+        check("新搜索不被旧结果覆盖", raceNames.joined(separator: "|"), "结果-快")
+        let racePhase = await MainActor.run { vm.phase }
+        check("竞态结束后为完成态", "\(racePhase)", "finished")
+
+        // 取消：View 层取消后状态应停在「已取消」，不把半成品当成功。
+        let cancelVM = await MainActor.run {
+            MultiSourceSearchViewModel(searcher: { source, _ in
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                return [RemoteBook(sourceID: source.id, name: "不该出现", author: "",
+                                   kind: "", intro: "", coverURL: "",
+                                   bookURL: "https://cancel.example/1", lastChapter: "")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run {
+            cancelVM.keyword = "取消"
+            cancelVM.search(sources: [searchA, searchB])
+        }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        await MainActor.run { cancelVM.cancel() }
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let cancelPhase = await MainActor.run { cancelVM.phase }
+        let cancelHits = await MainActor.run { cancelVM.hits.count }
+        check("取消后状态为已取消", "\(cancelPhase)", "cancelled")
+        check("取消后没有伪造结果", "\(cancelHits)", "0")
+
+
+        print("M16 章节匹配")
+
+        func titlesOf(_ names: [String]) -> [String] { names }
+
+        // 完全一致
+        let m1 = ChapterMatcher.match(originTitle: "第1章 陨落的天才", originIndex: 0, originTotal: 3,
+                                      targetTitles: titlesOf(["第1章 陨落的天才", "第2章 斗气"]))
+        check("完全一致标题", m1.kind.rawValue, "exact")
+        check("完全一致索引", "\(m1.targetIndex ?? -1)", "0")
+        check("完全一致可信度", "\(m1.confidence)", "1.0")
+        check("完全一致无需确认", "\(m1.kind.needsConfirmation)", "false")
+
+        // 编号写法差异（中文数字 / 阿拉伯数字）
+        let m2 = ChapterMatcher.match(originTitle: "第一章 陨落的天才", originIndex: 0, originTotal: 2,
+                                      targetTitles: titlesOf(["第1章 陨落的天才", "第2章 斗气"]))
+        check("中文数字与阿拉伯数字", m2.kind.rawValue, "normalized")
+        check("规范化匹配索引", "\(m2.targetIndex ?? -1)", "0")
+
+        // 标点与空格差异
+        let m3 = ChapterMatcher.match(originTitle: "第1章：陨落的天才", originIndex: 0, originTotal: 2,
+                                      targetTitles: titlesOf(["第1章 陨落的天才", "第2章 斗气"]))
+        check("标点差异可匹配", m3.kind.rawValue, "normalized")
+
+        // 卷名前缀
+        let m4 = ChapterMatcher.match(originTitle: "【第一卷】第1章 陨落的天才", originIndex: 0, originTotal: 2,
+                                      targetTitles: titlesOf(["第1章 陨落的天才", "第2章 斗气"]))
+        check("卷名差异可匹配", m4.kind.rawValue, "normalized")
+
+        // 章节号不同、标题高度相似：只能算模糊匹配，必须用户确认
+        let m5 = ChapterMatcher.match(originTitle: "第12章 风起云涌的时刻", originIndex: 11, originTotal: 20,
+                                      targetTitles: titlesOf(["第11章 风起云涌的时刻啊"]))
+        check("编号变化只算模糊", m5.kind.rawValue, "fuzzy")
+        check("模糊匹配需要确认", "\(m5.kind.needsConfirmation)", "true")
+
+        // 编号不同但标题完全一致且有两个候选：宁可标歧义，不自动挑
+        let m5b = ChapterMatcher.match(originTitle: "第12章 夜行", originIndex: 3, originTotal: 20,
+                                       targetTitles: titlesOf(["第11章 夜行", "第13章 夜行"]))
+        check("编号不同同名双候选为歧义", m5b.kind.rawValue, "ambiguous")
+
+        // 相似度足够高才算 fuzzy
+        let m6 = ChapterMatcher.match(originTitle: "第10章 风起云涌的时刻", originIndex: 5, originTotal: 20,
+                                      targetTitles: titlesOf(["第11章 风起云涌的时刻啊", "第12章 无关章节"]))
+        check("相似标题达到阈值", m6.kind.rawValue, "fuzzy")
+
+        // 相似度不足 → unmatched
+        let m7 = ChapterMatcher.match(originTitle: "第1章 开始", originIndex: 0, originTotal: 3,
+                                      targetTitles: titlesOf(["第2章 结束", "第3章 后记"]))
+        check("低相似度不匹配", m7.kind.rawValue, "unmatched")
+        check("未匹配没有索引", "\(m7.targetIndex == nil)", "true")
+
+        // 多个同名章节、没有上下文 → ambiguous，不能直接取第一个
+        let m8 = ChapterMatcher.match(originTitle: "序章", originIndex: 0, originTotal: 3,
+                                      targetTitles: titlesOf(["序章", "序章", "第1章 开始"]))
+        check("同名章节无上下文为歧义", m8.kind.rawValue, "ambiguous")
+        check("歧义保留候选", "\(m8.candidates.count)", "2")
+        check("歧义不给索引", "\(m8.targetIndex == nil)", "true")
+
+        // 同名章节 + 下一章能对上 → 可以定位，但可信度要低于完全一致
+        let m9 = ChapterMatcher.match(originTitle: "序章", originIndex: 0, originTotal: 3,
+                                      previousTitle: nil, nextTitle: "第1章 开始",
+                                      targetTitles: titlesOf(["序章", "序章", "第1章 开始"]))
+        check("上下文可消除同名歧义", m9.kind.rawValue, "exact")
+        check("上下文选中正确条目", "\(m9.targetIndex ?? -1)", "1")
+
+        // 章节合并 / 拆分
+        let m10 = ChapterMatcher.match(originTitle: "第5章 决战", originIndex: 4, originTotal: 10,
+                                       targetTitles: titlesOf(["第5章 决战 上", "第5章 决战 下"]))
+        check("疑似拆分标记歧义", m10.kind.rawValue, "ambiguous")
+
+        let m11 = ChapterMatcher.match(originTitle: "决战", originIndex: 4, originTotal: 10,
+                                       targetTitles: titlesOf(["决战 上"]))
+        check("无编号的拆分也可识别", m11.kind.rawValue, "ambiguous")
+
+        // 两个候选相似度接近 → ambiguous
+        let m12 = ChapterMatcher.match(originTitle: "第10章 风起云涌", originIndex: 9, originTotal: 20,
+                                       targetTitles: titlesOf(["第11章 风起云涌", "第12章 风起云涌"]))
+        check("相似候选并列标记歧义", m12.kind.rawValue, "ambiguous")
+
+        // 空输入
+        let m13 = ChapterMatcher.match(originTitle: "", originIndex: 0, originTotal: 1,
+                                       targetTitles: titlesOf(["第1章"]))
+        check("空标题不匹配", m13.kind.rawValue, "unmatched")
+        let m14 = ChapterMatcher.match(originTitle: "第1章 开始", originIndex: 0, originTotal: 1,
+                                       targetTitles: [])
+        check("空目录不匹配", m14.kind.rawValue, "unmatched")
+
+        // 手动选章
+        let manualMatch = ChapterMatcher.manual(index: 2, targetTitles: titlesOf(["一", "二", "三"]),
+                                                reason: "用户选择")
+        check("手动选择类型", manualMatch.kind.rawValue, "manual")
+        check("手动选择需要确认", "\(manualMatch.kind.needsConfirmation)", "true")
+        check("手动选择索引", "\(manualMatch.targetIndex ?? -1)", "2")
+
+        // 规范化辅助
+        check("提取阿拉伯章节号", "\(ChapterMatcher.chapterNumber("第012章 起步") ?? -1)", "12")
+        check("提取中文章节号", "\(ChapterMatcher.chapterNumber("第一百二十三章 终局") ?? -1)", "123")
+        check("核心标题去卷名", ChapterMatcher.coreTitle("【第二卷】第3章 雨夜"), "雨夜")
+
+        print("M16 换源候选与提交")
+
+        let currentSource = sampleSource(name: "当前源", url: "https://cur.example")
+        let validTarget = sampleSource(name: "目标源", url: "https://next.example")
+        var disabledTarget = sampleSource(name: "停用源", url: "https://off.example")
+        disabledTarget.enabled = false
+        let audioTarget = BookSource(id: UUID(), name: "音频源", group: "", sourceURL: "https://audio.example",
+                                     type: 1, enabled: true, enabledExplore: false, exploreURL: "",
+                                     searchURL: "https://audio.example/s?q={{key}}", header: "", comment: "",
+                                     weight: 0, lastUpdateTime: 0, importedAt: Date(),
+                                     collectionName: nil, rawJSON: validTarget.rawJSON)
+        let noSearchRaw = (try? JSONSerialization.data(withJSONObject:
+            ["bookSourceName": "无搜索", "bookSourceUrl": "https://nosearch.example"])) ?? Data()
+        let noSearchTarget = BookSource(id: UUID(), name: "无搜索", group: "",
+                                        sourceURL: "https://nosearch.example", type: 0,
+                                        enabled: true, enabledExplore: false, exploreURL: "",
+                                        searchURL: "", header: "", comment: "", weight: 0,
+                                        lastUpdateTime: 0, importedAt: Date(),
+                                        collectionName: nil, rawJSON: noSearchRaw)
+
+        let switchCandidates = RemoteSourceSwitchService.candidateSources(
+            all: [currentSource, validTarget, disabledTarget, audioTarget, noSearchTarget],
+            excludingSourceURL: currentSource.sourceURL)
+        check("候选只留可搜索文本源", "\(switchCandidates.count)", "1")
+        check("候选不包含当前来源", switchCandidates.first?.sourceURL ?? "", "https://next.example")
+        check("停用源不作为候选", "\(switchCandidates.contains { $0.name == "停用源" })", "false")
+        check("音频源不作为候选", "\(switchCandidates.contains { $0.name == "音频源" })", "false")
+        check("无搜索规则不作为候选", "\(switchCandidates.contains { $0.name == "无搜索" })", "false")
+
+        // 当前书源已删除（列表里没有那个 URL）时，仍有其他候选可选。
+        let candidatesWhenMissing = RemoteSourceSwitchService.candidateSources(
+            all: [validTarget, disabledTarget], excludingSourceURL: "https://deleted.example")
+        check("原书源删除后仍可换源", "\(candidatesWhenMissing.count)", "1")
+
+        // 换源前两道守卫：不联网就能判定
+        let originLink = RemoteBookLink(sourceID: currentSource.id,
+                                        sourceURL: currentSource.sourceURL,
+                                        sourceName: currentSource.name,
+                                        bookURL: "https://cur.example/book/1",
+                                        bookName: "测试书", author: "作者")
+        let origin = SourceSwitchOrigin(link: originLink, chapterKey: "https://cur.example/c/0#第1章 起",
+                                        chapterIndex: 0, chapterCount: 10, characterOffset: 120)
+        check("原章节标题从稳定 ID 提取", origin.chapterTitle, "第1章 起")
+
+        var originRemoteBook = RemoteBook(sourceID: currentSource.id, name: "测试书", author: "作者",
+                                          kind: "", intro: "", coverURL: "",
+                                          bookURL: "https://cur.example/book/1", lastChapter: "")
+        originRemoteBook.requestSpec = nil
+
+        do {
+            _ = try await RemoteSourceSwitchService.prepare(origin: origin, book: originRemoteBook,
+                                                            targetSource: currentSource)
+            check("同书源被拒绝", "没有报错", "应报错")
+        } catch let error as RemoteSourceSwitchError {
+            check("同书源被拒绝", "\(error)", "\(RemoteSourceSwitchError.sameSource)")
+        } catch {
+            check("同书源被拒绝", "\(error)", "\(RemoteSourceSwitchError.sameSource)")
+        }
+
+        let expectedNotSearchable = "\(RemoteSourceSwitchError.targetNotSearchable(noSearchTarget.name))"
+        do {
+            _ = try await RemoteSourceSwitchService.prepare(origin: origin, book: originRemoteBook,
+                                                            targetSource: noSearchTarget)
+            check("无搜索规则源被拒绝", "没有报错", "应报错")
+        } catch let error as RemoteSourceSwitchError {
+            check("无搜索规则源被拒绝", "\(error)", expectedNotSearchable)
+        } catch {
+            check("无搜索规则源被拒绝", "\(error)", expectedNotSearchable)
+        }
+
+        // 提交：字段替换、快照回滚
+        func chapters(_ names: [String]) -> [RemoteChapter] {
+            names.enumerated().map { RemoteChapter(name: $0.element,
+                                                   url: "https://next.example/c/\($0.offset)") }
+        }
+        func plan(match: ChapterMatchResult,
+                  offset: Int,
+                  chapterList: [RemoteChapter]? = nil) -> RemoteSourceSwitchPlan {
+            let list = chapterList ?? chapters(["第1章 起", "第2章 承", "第3章 转"])
+            let target = RemoteBook(sourceID: validTarget.id, name: "测试书", author: "作者",
+                                    kind: "", intro: "", coverURL: "",
+                                    bookURL: "https://next.example/book/1", lastChapter: "")
+            let link = RemoteBookLink(book: target, source: validTarget)
+            return RemoteSourceSwitchPlan(targetSourceID: validTarget.id,
+                                          targetSourceURL: validTarget.sourceURL,
+                                          targetSourceName: validTarget.name,
+                                          targetBook: target,
+                                          targetChapters: list,
+                                          match: match,
+                                          preservedOffset: offset,
+                                          newLink: link)
+        }
+
+        let exactMatch = ChapterMatcher.match(originTitle: "第2章 承", originIndex: 1, originTotal: 10,
+                                              targetTitles: ["第1章 起", "第2章 承", "第3章 转"])
+        let exactPlan = plan(match: exactMatch, offset: 88)
+        let fake = FakeSwitchBook(linkData: originLink.encoded(),
+                                  chapterKey: "https://cur.example/c/0#第1章 起",
+                                  chapterCount: 10, lastReadChapter: 0, offset: 120,
+                                  page: 3, progress: 0.05)
+        let snapshot = RemoteSwitchCommit.apply(exactPlan, to: fake)
+        check("提交换章节索引", "\(fake.lastReadChapter)", "1")
+        check("提交换章节键", fake.remoteChapterKey, exactPlan.targetChapters[1].id)
+        check("提交换目录章数", "\(fake.remoteChapterCount)", "3")
+        check("精确匹配保留章内位置", "\(fake.lastReadCharOffset)", "88")
+        check("提交重置页码", "\(fake.lastReadPage)", "0")
+        check("提交估算进度", "\(fake.totalProgress)", "\(1.0 / 3.0)")
+        let decodedLink = RemoteBookLink.decode(fake.remoteLinkData)
+        check("提交写入新来源", decodedLink?.sourceURL ?? "", "https://next.example")
+        check("提交保留书籍地址", decodedLink?.bookURL ?? "", "https://next.example/book/1")
+
+        RemoteSwitchCommit.restore(snapshot, to: fake)
+        check("回滚来源", RemoteBookLink.decode(fake.remoteLinkData)?.sourceURL ?? "", "https://cur.example")
+        check("回滚章节键", fake.remoteChapterKey, "https://cur.example/c/0#第1章 起")
+        check("回滚索引", "\(fake.lastReadChapter)", "0")
+        check("回滚位置", "\(fake.lastReadCharOffset)", "120")
+        check("回滚章数", "\(fake.remoteChapterCount)", "10")
+
+        // 模糊匹配不保留章内位置
+        let fuzzyMatch = ChapterMatchResult(kind: .fuzzy, targetIndex: 2, targetTitle: "第3章 转",
+                                            confidence: 0.9, reason: "相似", candidates: [])
+        let fuzzyPlan = plan(match: fuzzyMatch, offset: 0)
+        let fake2 = FakeSwitchBook(chapterKey: "old", chapterCount: 10, lastReadChapter: 0,
+                                   offset: 500, page: 4, progress: 0.1)
+        _ = RemoteSwitchCommit.apply(fuzzyPlan, to: fake2)
+        check("模糊匹配从章首开始", "\(fake2.lastReadCharOffset)", "0")
+
+        // 未匹配不写任何字段
+        let unmatchedPlan = plan(match: .unmatched("找不到"), offset: 0)
+        let fake3 = FakeSwitchBook(chapterKey: "old-key", chapterCount: 10, lastReadChapter: 2,
+                                   offset: 10, page: 1, progress: 0.2)
+        _ = RemoteSwitchCommit.apply(unmatchedPlan, to: fake3)
+        check("未匹配不修改来源", "\(fake3.remoteLinkData == nil)", "true")
+        check("未匹配不修改索引", "\(fake3.lastReadChapter)", "2")
+        check("未匹配不修改章节键", fake3.remoteChapterKey, "old-key")
+
+        // 计划进度估算
+        let firstMatch = ChapterMatcher.manual(index: 0, targetTitles: ["一", "二"], reason: "x")
+        let firstPlan = plan(match: firstMatch, offset: 0)
+        check("首章进度为零", "\(firstPlan.estimatedProgress)", "0.0")
+
+        print("M16 缓存隔离")
+
+        let chap = RemoteChapter(name: "第1章", url: "https://cdn.example/read/1")
+        let oldLink = RemoteBookLink(sourceID: currentSource.id, sourceURL: currentSource.sourceURL,
+                                     sourceName: currentSource.name,
+                                     bookURL: "https://cur.example/book/1", bookName: "测试书")
+        let newLink = RemoteBookLink(sourceID: validTarget.id, sourceURL: validTarget.sourceURL,
+                                     sourceName: validTarget.name,
+                                     bookURL: "https://cur.example/book/1", bookName: "测试书")
+        check("换源后缓存键不同",
+              RemoteChapterCache.cacheKey(chapter: chap, link: oldLink)
+                == RemoteChapterCache.cacheKey(chapter: chap, link: newLink) ? "same" : "diff", "diff")
+        check("换源后缓存目录不同",
+              RemoteChapterCache.bookFolder(link: oldLink) == RemoteChapterCache.bookFolder(link: newLink) ? "same" : "diff",
+              "diff")
+        var postChap = RemoteChapter(name: "第1章", url: "https://cdn.example/read/1")
+        postChap.requestSpec = LegadoRequestSpec(url: postChap.url, method: "POST", body: #"{"seq":[1]}"#)
+        check("同址不同 POST body 不共用缓存",
+              RemoteChapterCache.cacheKey(chapter: chap, link: oldLink)
+                == RemoteChapterCache.cacheKey(chapter: postChap, link: oldLink) ? "same" : "diff", "diff")
+        check("缓存键包含来源地址",
+              RemoteChapterCache.cacheKey(chapter: chap, link: oldLink).hasPrefix("https://cur.example|") ? "yes" : "no",
+              "yes")
+
+        // MARK: - M17：远程目录刷新与章节同步
+
+        print("M17 目录基线")
+
+        let m17Root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("m17-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: m17Root, withIntermediateDirectories: true)
+        let m17Source = sampleSource(name: "目录源", url: "https://catalog.example")
+        let m17BookID = UUID()
+        let m17Link = RemoteBookLink(sourceID: m17Source.id,
+                                     sourceURL: m17Source.sourceURL,
+                                     sourceName: m17Source.name,
+                                     bookURL: "https://catalog.example/book/1",
+                                     bookName: "目录测试书")
+
+        func catEntry(_ name: String, _ url: String, body: String? = nil) -> RemoteCatalogEntry {
+            RemoteCatalogEntry(name: name, url: url, requestBody: body)
+        }
+
+        func cat(_ name: String, _ url: String, body: String? = nil) -> RemoteChapter {
+            var chapter = RemoteChapter(name: name, url: url)
+            if let body {
+                chapter.requestSpec = LegadoRequestSpec(url: url, method: "POST", body: body)
+            }
+            return chapter
+        }
+
+        enum TocFailure: Sendable {
+            case cancel
+            case network
+        }
+
+        func saveBase(_ chapters: [RemoteChapter], bookID: UUID? = nil) {
+            _ = RemoteCatalogStore.save(RemoteCatalogSnapshot(link: m17Link, chapters: chapters),
+                                        bookID: bookID ?? m17BookID,
+                                        root: m17Root)
+        }
+
+        func planOf(_ chapters: [RemoteChapter],
+                    key: String,
+                    index: Int = 0,
+                    offset: Int = 0,
+                    force: Bool = false,
+                    verify: Bool = true,
+                    length: Int? = nil,
+                    lengthFailure: Bool = false,
+                    failure: TocFailure? = nil,
+                    bookID: UUID? = nil) async throws -> RemoteCatalogRefreshPlan {
+            try await RemoteCatalogRefreshService.prepare(
+                bookID: bookID ?? m17BookID,
+                link: m17Link,
+                chapterKey: key,
+                storedIndex: index,
+                offset: offset,
+                force: force,
+                baselineRoot: m17Root,
+                verifyOffset: verify,
+                tocFetcher: { _ in
+                    switch failure {
+                    case .cancel: throw CancellationError()
+                    case .network: throw URLError(.notConnectedToInternet)
+                    case nil: break
+                    }
+                    return RemoteBookDetail(name: "目录测试书",
+                                            author: "作者",
+                                            kind: "",
+                                            intro: "",
+                                            coverURL: "",
+                                            lastChapter: chapters.last?.name ?? "",
+                                            chapters: chapters)
+                },
+                chapterLengthFetcher: { _, _ in
+                    if lengthFailure { throw URLError(.timedOut) }
+                    return length ?? 99999
+                })
+        }
+
+        func fileExists(_ url: URL) -> Bool {
+            FileManager.default.fileExists(atPath: url.path)
+        }
+
+        let baseChapters = [cat("第1章 起", "https://c.example/c1"),
+                            cat("第2章 承", "https://c.example/c2"),
+                            cat("第3章 转", "https://c.example/c3")]
+        saveBase(baseChapters)
+
+        let loadedBase = RemoteCatalogStore.load(bookID: m17BookID, root: m17Root)
+        check("基线可读回", "\(loadedBase?.count ?? -1)", "3")
+        check("基线保存时间存在", "\(loadedBase?.savedAt != nil)", "true")
+        check("基线指纹稳定",
+              "\(loadedBase?.fingerprint == RemoteCatalogStore.load(bookID: m17BookID, root: m17Root)?.fingerprint)",
+              "true")
+        check("章节 id 与 RemoteChapter 一致",
+              catEntry("第1章 起", "https://c.example/c1").id,
+              RemoteChapter(name: "第1章 起", url: "https://c.example/c1").id)
+        check("anchor 不含章节名",
+              catEntry("第2章 承", "https://c.example/c2").anchor,
+              "https://c.example/c2")
+        var postEntryChapter = cat("第5章 试", "https://p.example/read", body: #"{"seq":1}"#)
+        check("POST 章节 id 含请求体",
+              RemoteCatalogEntry(postEntryChapter).id,
+              "https://p.example/read#第5章 试#" + #"{"seq":1}"#)
+        check("POST 章节 anchor 含请求体",
+              RemoteCatalogEntry(postEntryChapter).anchor,
+              "https://p.example/read#" + #"{"seq":1}"#)
+        let renamedPostChapter = cat("第5章 试炼", "https://p.example/read", body: #"{"seq":1}"#)
+        check("改名不改 anchor",
+              RemoteCatalogEntry(renamedPostChapter).anchor,
+              catEntry("第5章 试", "https://p.example/read", body: #"{"seq":1}"#).anchor)
+        let otherSourceLink = RemoteBookLink(sourceID: m17Source.id,
+                                             sourceURL: "https://other.example",
+                                             sourceName: "别的源",
+                                             bookURL: m17Link.bookURL,
+                                             bookName: "目录测试书")
+        check("基线不跨书源复用", "\(loadedBase?.matches(link: otherSourceLink) ?? true)", "false")
+        check("已有基线不重复写入",
+              "\(RemoteCatalogStore.recordIfAbsent(chapters: baseChapters, link: m17Link, bookID: m17BookID, root: m17Root))",
+              "false")
+        check("打开阅读器不覆盖已有基线",
+              "\(RemoteCatalogStore.recordIfAbsent(chapters: [cat("第1章 起", "https://c.example/c1")], link: m17Link, bookID: m17BookID, root: m17Root))",
+              "false")
+        check("基线仍保留原章数",
+              "\(RemoteCatalogStore.load(bookID: m17BookID, root: m17Root)?.count ?? -1)", "3")
+        let reclaimID = UUID()
+        _ = RemoteCatalogStore.save(RemoteCatalogSnapshot(link: m17Link, chapters: baseChapters),
+                                    bookID: reclaimID,
+                                    root: m17Root)
+        check("换源后旧基线被替换",
+              "\(RemoteCatalogStore.recordIfAbsent(chapters: baseChapters, link: otherSourceLink, bookID: reclaimID, root: m17Root))",
+              "true")
+
+        print("M17 目录差异")
+
+        do {
+            let plan = try await planOf(baseChapters, key: baseChapters[1].id, index: 1, offset: 120)
+            check("完全一致：无变化", "\(plan.diff?.hasChanges ?? true)", "false")
+            check("完全一致：未变化章数", "\(plan.diff?.unchangedCount ?? -1)", "3")
+            check("完全一致：匹配为 exact", plan.progress.match.kind.rawValue, "exact")
+            check("完全一致：保留偏移", "\(plan.progress.newOffset)", "120")
+            check("完全一致：策略保留", plan.progress.policy.rawValue, "preserved")
+            check("完全一致：同锚点不校验长度", "\(plan.progress.verifiedLength == nil)", "true")
+        } catch {
+            check("完全一致：不应报错", "\(error)", "成功")
+        }
+
+        let addedChapters = baseChapters + [cat("第4章 合", "https://c.example/c4")]
+        do {
+            let plan = try await planOf(addedChapters, key: baseChapters[1].id, index: 1, offset: 50)
+            check("新增章节：计数", "\(plan.diff?.added.count ?? -1)", "1")
+            check("新增章节：不算顺序变化", "\(plan.diff?.reordered.count ?? -1)", "0")
+            check("新增章节：新总数", "\(plan.newCount)", "4")
+            check("新增章节：原章节仍匹配", plan.progress.match.kind.rawValue, "exact")
+        } catch {
+            check("新增章节：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let plan = try await planOf([baseChapters[0], baseChapters[2]],
+                                        key: baseChapters[1].id, index: 1, offset: 300)
+            check("删除章节：计数", "\(plan.diff?.removed.count ?? -1)", "1")
+            check("删除当前章：识别为已删除", "\(plan.progress.originRemoved)", "true")
+            check("删除当前章：定位到原上一章", plan.progress.policy.rawValue, "locatedAtPrevious")
+            check("删除当前章：新索引", "\(plan.progress.newIndex ?? -1)", "0")
+            check("删除当前章：从章首开始", "\(plan.progress.newOffset)", "0")
+        } catch {
+            check("删除章节：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let plan = try await planOf([baseChapters[1], baseChapters[2]],
+                                        key: baseChapters[0].id, index: 0, offset: 66)
+            check("首章被删：无上一章时用下一章", plan.progress.policy.rawValue, "locatedAtNext")
+            check("首章被删：新索引", "\(plan.progress.newIndex ?? -1)", "0")
+        } catch {
+            check("首章被删：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let renamed = [baseChapters[0],
+                           cat("第2章 承（修订）", "https://c.example/c2"),
+                           baseChapters[2]]
+            let plan = try await planOf(renamed, key: baseChapters[1].id, index: 1, offset: 88)
+            check("标题变化：计入改名", "\(plan.diff?.renamed.count ?? -1)", "1")
+            check("标题变化：不算增删",
+                  "\((plan.diff?.added.count ?? 0) + (plan.diff?.removed.count ?? 0))", "0")
+            check("标题变化：进度按标题规范化匹配", plan.progress.match.kind.rawValue, "normalized")
+            check("标题变化：偏移保留", "\(plan.progress.newOffset)", "88")
+        } catch {
+            check("标题变化：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase([cat("第1章 起", "https://w.example/1")])
+            let plan = try await planOf([cat("第1章&nbsp; 起", "https://w.example/1")],
+                                        key: "https://w.example/1#第1章 起",
+                                        index: 0)
+            check("只差空白的标题不算改名", "\(plan.diff?.renamed.count ?? -1)", "0")
+            check("只差空白视为未变化", "\(plan.diff?.hasChanges ?? true)", "false")
+        } catch {
+            check("空白差异：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase(baseChapters)
+            let reordered = [baseChapters[0], baseChapters[2], baseChapters[1]]
+            let plan = try await planOf(reordered, key: baseChapters[1].id, index: 1, offset: 10)
+            check("顺序调整：计数", "\(plan.diff?.reordered.count ?? -1)", "1")
+            check("顺序调整：不算增删",
+                  "\((plan.diff?.added.count ?? 0) + (plan.diff?.removed.count ?? 0))", "0")
+            check("顺序调整：未变化章数", "\(plan.diff?.unchangedCount ?? -1)", "2")
+            check("顺序调整：进度跟随章节", "\(plan.progress.newIndex ?? -1)", "2")
+        } catch {
+            check("顺序调整：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase(baseChapters)
+            let relocated = [baseChapters[0],
+                             cat("第2章 承", "https://c.example/c2-v2"),
+                             baseChapters[2]]
+            let plan = try await planOf(relocated, key: baseChapters[1].id, index: 1, offset: 500,
+                                        length: 400)
+            check("地址变化：计入 relocation", "\(plan.diff?.relocated.count ?? -1)", "1")
+            check("地址变化：算作改动", "\(plan.diff?.hasChanges ?? false)", "true")
+            check("地址变化：偏移按新正文收敛", "\(plan.progress.newOffset)", "400")
+            check("地址变化：记录新正文长度", "\(plan.progress.verifiedLength ?? -1)", "400")
+            check("地址变化：仍然保留章内位置", plan.progress.policy.rawValue, "preserved")
+        } catch {
+            check("地址变化：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase([cat("第5章 试", "https://p.example/read", body: #"{"seq":1}"#)])
+            let changedBody = [cat("第5章 试", "https://p.example/read", body: #"{"seq":2}"#)]
+            let plan = try await planOf(changedBody, key: "https://p.example/read#第5章 试#" + #"{"seq":1}"#)
+            check("请求参数变化：计入 relocation", "\(plan.diff?.relocated.count ?? -1)", "1")
+            check("请求参数变化：不算一删一增",
+                  "\((plan.diff?.added.count ?? 0) + (plan.diff?.removed.count ?? 0))", "0")
+        } catch {
+            check("请求参数变化：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase([cat("第1章 序", "https://d.example/1"), cat("第2章 试炼", "https://d.example/2")])
+            let duplicated = [cat("第1章 序", "https://d.example/1"),
+                              cat("第2章 试炼", "https://d.example/2a"),
+                              cat("第9章 试炼", "https://d.example/9")]
+            let plan = try await planOf(duplicated, key: "https://d.example/2#第2章 试炼", index: 1)
+            check("同名多候选：不合并", "\(plan.diff?.relocated.count ?? -1)", "0")
+            check("同名多候选：标不确定", "\((plan.diff?.uncertain.count ?? 0) > 0)", "true")
+            check("同名多候选：删除项仍在", "\(plan.diff?.removed.count ?? -1)", "1")
+            check("同名多候选：新增项仍在", "\(plan.diff?.added.count ?? -1)", "2")
+        } catch {
+            check("同名多候选：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let mergeSplit = ChapterMatcher.match(originTitle: "第5章 决战",
+                                                  originIndex: 4,
+                                                  originTotal: 20,
+                                                  targetTitles: ["第6章 决战 上", "第6章 决战 下"])
+            check("合并拆分判为歧义", mergeSplit.kind.rawValue, "ambiguous")
+        }
+
+        print("M17 进度迁移")
+
+        do {
+            saveBase([cat("第1章 序", "https://e.example/1"),
+                      cat("第2章 试炼", "https://e.example/2"),
+                      cat("第3章 尾", "https://e.example/3")])
+            let ambiguous = [cat("第5章 试炼", "https://e.example/5a"),
+                             cat("第5章 试炼", "https://e.example/5b")]
+            let plan = try await planOf(ambiguous, key: "https://e.example/2#第2章 试炼", index: 1)
+            check("歧义：匹配类型", plan.progress.match.kind.rawValue, "ambiguous")
+            check("歧义：不给新索引", "\(plan.progress.newIndex == nil)", "true")
+            check("歧义：要求用户选择", plan.progress.policy.rawValue, "needsChoice")
+            check("歧义：给出候选", "\(plan.progress.candidates.count)", "2")
+            check("歧义：不能直接提交", "\(plan.canCommit)", "false")
+        } catch {
+            check("歧义：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase([cat("第1章 孤章", "https://f.example/1")])
+            let plan = try await planOf([cat("第9章 无关", "https://f.example/9")],
+                                        key: "https://f.example/1#第1章 孤章", index: 0)
+            check("未匹配且无邻章：交给用户", plan.progress.policy.rawValue, "needsChoice")
+            check("未匹配：不跳第一章", "\(plan.progress.newIndex == nil)", "true")
+            check("未匹配：不能直接提交", "\(plan.canCommit)", "false")
+        } catch {
+            check("未匹配：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase([cat("第12章 风雪夜归人", "https://i.example/12")])
+            let plan = try await planOf([cat("第45章 风雪夜归人啊", "https://i.example/45")],
+                                        key: "https://i.example/12#第12章 风雪夜归人",
+                                        index: 0,
+                                        offset: 700)
+            check("模糊匹配：类型", plan.progress.match.kind.rawValue, "fuzzy")
+            check("模糊匹配：从章首开始", "\(plan.progress.newOffset)", "0")
+            check("模糊匹配：策略为归零", plan.progress.policy.rawValue, "dropped")
+            check("模糊匹配：仍可提交（需确认）", "\(plan.canCommit)", "true")
+        } catch {
+            check("模糊匹配：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            saveBase([cat("第2章 承", "https://j.example/c2")])
+            let plan = try await planOf([cat("第2章 承", "https://j.example/c2-new")],
+                                        key: "https://j.example/c2#第2章 承",
+                                        index: 0,
+                                        offset: 500,
+                                        lengthFailure: true)
+            check("校验失败仍可刷新", "\(plan.newCount)", "1")
+            check("校验失败保留原偏移", "\(plan.progress.newOffset)", "500")
+            checkContains("校验失败有说明", plan.progress.note, "未能校验")
+            check("校验失败不标记已验证", "\(plan.progress.verifiedLength == nil)", "true")
+        } catch {
+            check("校验失败：不应报错", "\(error)", "成功")
+        }
+
+        check("偏移收敛到正文长度",
+              "\(RemoteProgressMigrationService.clampOffset(900, textLength: 500))", "500")
+        check("偏移不越界时保持",
+              "\(RemoteProgressMigrationService.clampOffset(88, textLength: 500))", "88")
+        check("空正文保留原偏移",
+              "\(RemoteProgressMigrationService.clampOffset(88, textLength: 0))", "88")
+        check("邻章兜底只认唯一同名",
+              "\(RemoteProgressMigrationService.uniqueIndex(for: "第2章 承", in: ["第1章 起", "第2章 承"]) ?? -1)",
+              "1")
+        check("邻章兜底拒绝多候选",
+              "\(RemoteProgressMigrationService.uniqueIndex(for: "第2章 承", in: ["第2章 承", "第2章 承"]) == nil)",
+              "true")
+
+        print("M17 目录校验")
+
+        do {
+            _ = try await planOf([], key: baseChapters[0].id)
+            check("空目录被拒绝", "没有报错", "应报错")
+        } catch {
+            checkContains("空目录给出原因", error.localizedDescription, "没有取到目录")
+        }
+
+        do {
+            _ = try await planOf([cat("", "https://g.example/1")], key: baseChapters[0].id)
+            check("缺章节名被拒绝", "没有报错", "应报错")
+        } catch {
+            checkContains("缺章节名给出原因", error.localizedDescription, "没有章节名")
+        }
+
+        do {
+            _ = try await planOf([cat("第1章 甲", "https://g.example/2"),
+                                  cat("第1章 甲", "https://g.example/2")],
+                                 key: baseChapters[0].id)
+            check("重复章节被拒绝", "没有报错", "应报错")
+        } catch {
+            checkContains("重复章节给出原因", error.localizedDescription, "重复")
+        }
+
+        let shrinkBase = (1...20).map { cat("第\($0)章 内\($0)", "https://h.example/\($0)") }
+        let shrinkNew = (1...5).map { cat("第\($0)章 内\($0)", "https://h.example/\($0)") }
+        do {
+            saveBase(shrinkBase)
+            _ = try await planOf(shrinkNew, key: "https://h.example/1#第1章 内1")
+            check("章数腰斩需确认", "没有报错", "应报错")
+        } catch {
+            check("章数腰斩可强制继续",
+                  "\((error as? RemoteCatalogRefreshError)?.isForceable ?? false)", "true")
+            checkContains("章数腰斩给出原因", error.localizedDescription, "少了超过一半")
+        }
+        do {
+            let forced = try await planOf(shrinkNew, key: "https://h.example/1#第1章 内1", force: true)
+            check("确认后继续刷新", "\(forced.newCount)", "5")
+            check("确认后仍保留进度", "\(forced.progress.newIndex ?? -1)", "0")
+        } catch {
+            check("确认后不应报错", "\(error)", "成功")
+        }
+
+        do {
+            _ = try await planOf(baseChapters, key: baseChapters[0].id, failure: .network)
+            check("请求失败被上报", "没有报错", "应报错")
+        } catch {
+            checkContains("请求失败给出原因", error.localizedDescription, "获取目录失败")
+        }
+
+        do {
+            _ = try await planOf(baseChapters, key: baseChapters[0].id, failure: .cancel)
+            check("取消被上报", "没有报错", "应报错")
+        } catch {
+            check("取消有独立文案", error.localizedDescription, "目录刷新已取消。")
+        }
+
+        do {
+            let freshID = UUID()
+            let fresh = try await planOf(baseChapters, key: baseChapters[0].id, offset: 10, bookID: freshID)
+            check("首次刷新无基线", "\(fresh.diff == nil)", "true")
+            check("首次刷新按标题定位", fresh.progress.match.kind.rawValue, "exact")
+            check("首次刷新原章数为零", "\(fresh.previousCount)", "0")
+        } catch {
+            check("首次刷新：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let foreignID = UUID()
+            _ = RemoteCatalogStore.save(RemoteCatalogSnapshot(link: otherSourceLink, chapters: baseChapters),
+                                        bookID: foreignID,
+                                        root: m17Root)
+            let plan = try await planOf(baseChapters, key: baseChapters[0].id, bookID: foreignID)
+            check("其他书源的基线不参与比对", "\(plan.diff == nil)", "true")
+        } catch {
+            check("其他书源基线：不应报错", "\(error)", "成功")
+        }
+
+        print("M17 提交与回滚")
+
+        // 前面几组用例把基线换成了别的目录，这里恢复成本组要用的三章。
+        saveBase(baseChapters)
+
+        do {
+            let plan = try await planOf(baseChapters, key: baseChapters[1].id, index: 1, offset: 120)
+            let fake = FakeSwitchBook(chapterKey: baseChapters[1].id,
+                                      chapterCount: 3,
+                                      lastReadChapter: 1,
+                                      offset: 120,
+                                      page: 5,
+                                      progress: 0.3)
+            let snapshot = RemoteCatalogCommit.apply(plan, to: fake)
+            check("提交后章数", "\(fake.remoteChapterCount)", "3")
+            check("提交后章节键", fake.remoteChapterKey, baseChapters[1].id)
+            check("提交后索引", "\(fake.lastReadChapter)", "1")
+            check("提交后偏移", "\(fake.lastReadCharOffset)", "120")
+            check("提交后页码归零", "\(fake.lastReadPage)", "0")
+            check("提交不改书源绑定", "\(fake.remoteLinkData == nil)", "true")
+
+            // 模拟 context.save 失败后的回滚
+            RemoteCatalogCommit.restore(snapshot, to: fake)
+            check("回滚章节键", fake.remoteChapterKey, baseChapters[1].id)
+            check("回滚页码", "\(fake.lastReadPage)", "5")
+            check("回滚偏移", "\(fake.lastReadCharOffset)", "120")
+            check("回滚进度", "\(fake.totalProgress)", "0.3")
+        } catch {
+            check("提交：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let plan = try await planOf(addedChapters, key: baseChapters[1].id, index: 1, offset: 60)
+            let kept = RemoteCatalogRefreshService.keepingOldProgress(plan)
+            let fake = FakeSwitchBook(chapterKey: "old-key",
+                                      chapterCount: 3,
+                                      lastReadChapter: 1,
+                                      offset: 200,
+                                      page: 3,
+                                      progress: 0.5)
+            _ = RemoteCatalogCommit.apply(kept, to: fake)
+            check("保留旧进度：章节键不变", fake.remoteChapterKey, "old-key")
+            check("保留旧进度：偏移不变", "\(fake.lastReadCharOffset)", "200")
+            check("保留旧进度：页码不变", "\(fake.lastReadPage)", "3")
+            check("保留旧进度：章数仍更新", "\(fake.remoteChapterCount)", "4")
+            check("保留旧进度：可提交", "\(kept.canCommit)", "true")
+        } catch {
+            check("保留旧进度：不应报错", "\(error)", "成功")
+        }
+
+        do {
+            let plan = try await planOf(baseChapters, key: baseChapters[1].id, index: 1)
+            let manual = RemoteCatalogRefreshService.applyingManualSelection(plan, index: 2, reason: "手动选章")
+            check("手动选章：采用该章", "\(manual.progress.newIndex ?? -1)", "2")
+            check("手动选章：不伪装成 exact", manual.progress.match.kind.rawValue, "manual")
+            check("手动选章：从章首开始", "\(manual.progress.newOffset)", "0")
+        } catch {
+            check("手动选章：不应报错", "\(error)", "成功")
+        }
+
+        print("M17 缓存剪枝")
+
+        do {
+            let cacheDir = m17Root.appendingPathComponent("cache", isDirectory: true)
+            let keptChapter = cat("第1章 起", "https://k.example/c1")
+            let staleChapter = cat("第2章 承", "https://k.example/c2")
+            let provider = FakeProvider(toc: RemoteBookDetail(name: "目录测试书",
+                                                            author: "",
+                                                            kind: "",
+                                                            intro: "",
+                                                            coverURL: "",
+                                                            lastChapter: "",
+                                                            chapters: [keptChapter, staleChapter]),
+                                        texts: [keptChapter.id: String(repeating: "正文", count: 100),
+                                                staleChapter.id: String(repeating: "旧文", count: 100)])
+            let cache = RemoteChapterCache(provider: provider, directory: cacheDir)
+            _ = try? await cache.text(for: keptChapter, link: m17Link)
+            _ = try? await cache.text(for: staleChapter, link: m17Link)
+
+            let otherBookLink = RemoteBookLink(sourceID: m17Source.id,
+                                               sourceURL: m17Link.sourceURL,
+                                               sourceName: m17Link.sourceName,
+                                               bookURL: "https://catalog.example/book/2",
+                                               bookName: "另一本")
+            _ = try? await cache.text(for: keptChapter, link: otherBookLink)
+
+            func cacheFile(_ chapter: RemoteChapter, _ link: RemoteBookLink) -> URL {
+                RemoteChapterCache.fileURL(key: RemoteChapterCache.cacheKey(chapter: chapter, link: link),
+                                           link: link,
+                                           root: cacheDir)
+            }
+            let keptFile = cacheFile(keptChapter, m17Link)
+            let staleFile = cacheFile(staleChapter, m17Link)
+            let otherFile = cacheFile(keptChapter, otherBookLink)
+            check("缓存文件已写盘", "\(fileExists(keptFile) && fileExists(staleFile))", "true")
+
+            let result = await cache.prune(link: m17Link, keeping: [keptChapter.id])
+            check("只删失效章节缓存", "\(result.diskRemoved)", "1")
+            check("有效章节缓存保留", "\(fileExists(keptFile))", "true")
+            check("失效章节缓存已删", "\(fileExists(staleFile))", "false")
+            check("其他书缓存不受影响", "\(fileExists(otherFile))", "true")
+            check("内存同步清理", "\(result.memory)", "1")
+            check("内存保留有效章节",
+                  await cache.cachedText(for: keptChapter, link: m17Link) != nil ? "true" : "false",
+                  "true")
+        }
+
+        print("M17 并发与顺序算法")
+
+        let gateBookID = UUID()
+        let gateResults = await MainActor.run { () -> (Bool, Bool, Bool) in
+            let first = RemoteCatalogRefreshGate.begin(gateBookID)
+            let second = RemoteCatalogRefreshGate.begin(gateBookID)
+            RemoteCatalogRefreshGate.end(gateBookID)
+            let third = RemoteCatalogRefreshGate.begin(gateBookID)
+            RemoteCatalogRefreshGate.end(gateBookID)
+            return (first, second, third)
+        }
+        check("首次刷新可加锁", "\(gateResults.0)", "true")
+        check("重复刷新被拦截", "\(gateResults.1)", "false")
+        check("结束后可再次加锁", "\(gateResults.2)", "true")
+
+        // MARK: - 字体字重（M18-B1）
+
+        print("M18-B1 字体字重映射与字面选择")
+        // 1. trait ↔ 100…900 刻度：锚点必须精确，越界必须夹住。
+        check("trait 0 → 400", "\(FontWeightScale.weightClass(forTrait: 0))", "400")
+        check("trait 0.4 → 700", "\(FontWeightScale.weightClass(forTrait: 0.4))", "700")
+        check("trait -0.4 → 300", "\(FontWeightScale.weightClass(forTrait: -0.4))", "300")
+        check("trait 0.23 → 500", "\(FontWeightScale.weightClass(forTrait: 0.23))", "500")
+        check("trait 0.3 → 600", "\(FontWeightScale.weightClass(forTrait: 0.3))", "600")
+        check("trait 1.0 上界夹到 900", "\(FontWeightScale.weightClass(forTrait: 1.0))", "900")
+        check("trait -1.0 下界夹到 100", "\(FontWeightScale.weightClass(forTrait: -1.0))", "100")
+        check("400 → trait 0", String(format: "%.3f", FontWeightScale.trait(forWeightClass: 400)), "0.000")
+        check("700 → trait 0.4", String(format: "%.3f", FontWeightScale.trait(forWeightClass: 700)), "0.400")
+        check("900 → trait 0.62", String(format: "%.3f", FontWeightScale.trait(forWeightClass: 900)), "0.620")
+        check("刻度越界向下夹到 100", String(format: "%.3f", FontWeightScale.trait(forWeightClass: 40)), "-0.800")
+        check("刻度越界向上夹住", String(format: "%.3f", FontWeightScale.trait(forWeightClass: 1200)), "0.620")
+        check("600 往返一致", "\(FontWeightScale.weightClass(forTrait: FontWeightScale.trait(forWeightClass: 600)))", "600")
+        check("显示名 400 为 Regular", FontWeightScale.name(forWeightClass: 400), "Regular")
+        check("显示名 900 为 Black", FontWeightScale.name(forWeightClass: 900), "Black")
+
+        // 2. Variable Font 轴范围截断：超上限取上限、超下限取下限，范围内保持原值。
+        let latinAxis = FontWeightAxisRange(minimum: 400, maximum: 700)
+        check("轴内取值不变", String(format: "%.0f", latinAxis.clamp(weightClass: 550)), "550")
+        check("超上限截断到 700", String(format: "%.0f", latinAxis.clamp(weightClass: 900)), "700")
+        check("超下限截断到 400", String(format: "%.0f", latinAxis.clamp(weightClass: 300)), "400")
+        check("边界值 700 保持", String(format: "%.0f", latinAxis.clamp(weightClass: 700)), "700")
+        let wideAxis = FontWeightAxisRange(minimum: 100, maximum: 900)
+        check("宽轴 900 可用", String(format: "%.0f", wideAxis.clamp(weightClass: 900)), "900")
+        let reversedAxis = FontWeightAxisRange(minimum: 700, maximum: 400)
+        check("轴范围反向时按大小取上界", String(format: "%.0f", reversedAxis.clamp(weightClass: 900)), "700")
+
+        // 3. 静态字体就近选字面；4. 距离相同时优先更粗。
+        let regularBold = [400, 700]
+        let upright = [false, false]
+        check("480 更接近 Regular",
+              "\(FontFaceSelection.bestIndex(targetClass: 480, weights: regularBold, italicFlags: upright, requestItalic: false) ?? -1)", "0")
+        check("600 更接近 Bold",
+              "\(FontFaceSelection.bestIndex(targetClass: 600, weights: regularBold, italicFlags: upright, requestItalic: false) ?? -1)", "1")
+        check("700 精确命中 Bold",
+              "\(FontFaceSelection.bestIndex(targetClass: 700, weights: regularBold, italicFlags: upright, requestItalic: false) ?? -1)", "1")
+        check("400 精确命中 Regular",
+              "\(FontFaceSelection.bestIndex(targetClass: 400, weights: regularBold, italicFlags: upright, requestItalic: false) ?? -1)", "0")
+        check("450 距离相同取更粗",
+              "\(FontFaceSelection.bestIndex(targetClass: 450, weights: [400, 500], italicFlags: [false, false], requestItalic: false) ?? -1)", "1")
+        check("400 两侧等距取更粗",
+              "\(FontFaceSelection.bestIndex(targetClass: 400, weights: [300, 500], italicFlags: [false, false], requestItalic: false) ?? -1)", "1")
+        check("单字面只有自己",
+              "\(FontFaceSelection.bestIndex(targetClass: 900, weights: [400], italicFlags: [false], requestItalic: false) ?? -1)", "0")
+        check("没有字面时返回空",
+              "\(FontFaceSelection.bestIndex(targetClass: 400, weights: [], italicFlags: [], requestItalic: false) == nil)", "true")
+        check("斜体请求命中斜体字面",
+              "\(FontFaceSelection.bestIndex(targetClass: 400, weights: [400, 400], italicFlags: [false, true], requestItalic: true) ?? -1)", "1")
+        check("无斜体字面时退回正体",
+              "\(FontFaceSelection.bestIndex(targetClass: 400, weights: [400], italicFlags: [false], requestItalic: true) ?? -1)", "0")
+
+        // 5. 单字面字体合成加粗的边界：差得太少不合成，越大越粗，且封顶。
+        check("无差距不合成", String(format: "%.2f", FontSyntheticWeight.stroke(targetClass: 400, effectiveClass: 400)), "0.00")
+        check("差距 49 不合成", String(format: "%.2f", FontSyntheticWeight.stroke(targetClass: 449, effectiveClass: 400)), "0.00")
+        let atThreshold = FontSyntheticWeight.stroke(targetClass: 450, effectiveClass: 400)
+        check("差距 50 开始合成", "\(atThreshold > 0)", "true")
+        let gap100 = FontSyntheticWeight.stroke(targetClass: 500, effectiveClass: 400)
+        let gap300 = FontSyntheticWeight.stroke(targetClass: 700, effectiveClass: 400)
+        check("差距越大越粗", "\(gap300 > gap100)", "true")
+        check("700 的合成量", String(format: "%.2f", gap300), "3.45")
+        check("合成封顶 4.0", String(format: "%.2f", FontSyntheticWeight.stroke(targetClass: 900, effectiveClass: 400)), "4.00")
+        check("比现有字面更细时不合成", String(format: "%.2f", FontSyntheticWeight.stroke(targetClass: 300, effectiveClass: 400)), "0.00")
+        check("多字面取到 Bold 后补少量合成",
+              String(format: "%.2f", FontSyntheticWeight.stroke(targetClass: 900, effectiveClass: 700)), "2.50")
+
+        // 6./7. 注册判定：305 要真的能取到同名字面才算可用。
+        let ok305 = FontRegistrationPolicy.outcome(errorCode: 305, filePostScript: "TsangerJinKai03-W04",
+                                                   resolvedPostScript: "TsangerJinKai03-W04")
+        check("305 且能取到同名字面 → 可用", "\(ok305 == .alreadyAvailable)", "true")
+        check("305 判定为可用", "\(ok305.isAccepted)", "true")
+        check("104 已注册 → 可用",
+              "\(FontRegistrationPolicy.outcome(errorCode: 104, filePostScript: "ArialMT", resolvedPostScript: "ArialMT").isAccepted)", "true")
+        check("105 已注册 → 可用",
+              "\(FontRegistrationPolicy.outcome(errorCode: 105, filePostScript: "ArialMT", resolvedPostScript: "ArialMT").isAccepted)", "true")
+        check("注册成功 → 可用",
+              "\(FontRegistrationPolicy.outcome(errorCode: nil, filePostScript: nil, resolvedPostScript: nil).isAccepted)", "true")
+        check("305 但系统取不到字面 → 失败",
+              "\(FontRegistrationPolicy.outcome(errorCode: 305, filePostScript: "Ghost-Font", resolvedPostScript: nil).isAccepted)", "false")
+        check("305 但取到的是别的字体 → 失败",
+              "\(FontRegistrationPolicy.outcome(errorCode: 305, filePostScript: "Ghost-Font", resolvedPostScript: "Helvetica").isAccepted)", "false")
+        check("305 但文件读不出 PS 名 → 失败",
+              "\(FontRegistrationPolicy.outcome(errorCode: 305, filePostScript: nil, resolvedPostScript: "ArialMT").isAccepted)", "false")
+        check("305 但文件 PS 名为空 → 失败",
+              "\(FontRegistrationPolicy.outcome(errorCode: 305, filePostScript: "", resolvedPostScript: "").isAccepted)", "false")
+        check("非法字体数据 102 → 失败",
+              "\(FontRegistrationPolicy.outcome(errorCode: 102, filePostScript: "X", resolvedPostScript: "X").isAccepted)", "false")
+        check("失败结果不是可用",
+              "\(FontRegistrationPolicy.outcome(errorCode: 102, filePostScript: "X", resolvedPostScript: "X") == .rejected(code: 102))", "true")
+
+        // MARK: - EPUB 图片（M18-B2）
+
+        print("M18-B2 EPUB 图片路径与识别")
+        /// 把解析结果压成字符串，便于断言具体分支。
+        func imageKey(_ raw: String, base: String = "OEBPS/text/c1.xhtml") -> String {
+            switch EPUBImageSource.resolve(raw, baseFile: base) {
+            case .bundled(let key): return "bundled:" + key
+            case .inline(let data): return "inline:\(data.count)"
+            case .remote(let url): return "remote:" + url
+            case .invalid: return "invalid"
+            }
+        }
+
+        // 1. 相对路径 / 子目录 / 上级目录
+        check("同目录相对路径", imageKey("pic.png"), "bundled:OEBPS/text/pic.png")
+        check("子目录相对路径", imageKey("images/pic.png"), "bundled:OEBPS/text/images/pic.png")
+        check("../ 回到上级目录", imageKey("../pic/a.png"), "bundled:OEBPS/pic/a.png")
+        check("多级 ../ 回退", imageKey("../../a.png", base: "OEBPS/text/sub/c1.xhtml"), "bundled:OEBPS/a.png")
+        check("根路径绝对引用", imageKey("/OEBPS/pic/a.png"), "bundled:OEBPS/pic/a.png")
+        check("带 fragment 的引用只要文件",
+              imageKey("pic.png#frag"), "bundled:OEBPS/text/pic.png")
+
+        // 2. URL 编码（空格 / 中文）
+        check("空格百分号编码", imageKey("../pic/cover%20art.png"), "bundled:OEBPS/pic/cover art.png")
+        check("中文百分号编码",
+              imageKey("../pic/%E6%8F%92%E5%9B%BE%E7%94%B2.png"),
+              "bundled:OEBPS/pic/插图甲.png")
+        check("已解码的中文路径保持原样", imageKey("../pic/插图甲.png"), "bundled:OEBPS/pic/插图甲.png")
+
+        // 3. MIME 类型识别
+        check("PNG 大写后缀", EPUBImageSource.mimeType(forPath: "a/B/C.PNG") ?? "nil", "image/png")
+        check("JPEG", EPUBImageSource.mimeType(forPath: "x/y.jpg") ?? "nil", "image/jpeg")
+        check("GIF", EPUBImageSource.mimeType(forPath: "x/y.gif") ?? "nil", "image/gif")
+        check("WebP", EPUBImageSource.mimeType(forPath: "x/y.webp") ?? "nil", "image/webp")
+        check("SVG", EPUBImageSource.mimeType(forPath: "x/y.svg") ?? "nil", "image/svg+xml")
+        check("未知后缀返回空", EPUBImageSource.mimeType(forPath: "x/y.xyz") ?? "nil", "nil")
+        check("支持格式判断", "\(EPUBImageSource.isSupported(path: "a.png"))", "true")
+        check("不支持格式判断", "\(EPUBImageSource.isSupported(path: "a.exe"))", "false")
+
+        // 4. 内嵌 base64 与外链
+        let payload = Data("hello".utf8).base64EncodedString()
+        check("base64 内嵌图可解码",
+              imageKey("data:image/png;base64,\(payload)"), "inline:5")
+        check("非图片 data URI 也算无效",
+              imageKey("data:text/plain;base64,\(payload)"), "inline:5")
+        check("缺少 base64 标记视为无效", imageKey("data:image/png,abc"), "invalid")
+        check("外链图片单独归类",
+              imageKey("https://example.com/a.png"), "remote:https://example.com/a.png")
+        check("空 src 无效", imageKey("   "), "invalid")
+        check("脚本伪协议无效", imageKey("javascript:void(0)"), "invalid")
+        check("file:// 不作为本地资源", imageKey("file:///tmp/a.png"), "invalid")
+
+        // 5./6./7. 空章节判定：失败占位也算「有内容」
+        check("真正空章节判为空", "\(ChapterRenderStats().isEmpty)", "true")
+        check("纯图片章节不算空", "\(ChapterRenderStats(textLength: 0, imageCount: 1).isEmpty)", "false")
+        check("图片加载失败也不算空",
+              "\(ChapterRenderStats(textLength: 0, imageCount: 0, failedImageCount: 1).isEmpty)", "false")
+        check("只有标题的章节不算空", "\(ChapterRenderStats(textLength: 7).isEmpty)", "false")
+        check("图片元素计数含失败",
+              "\(ChapterRenderStats(imageCount: 2, failedImageCount: 1).imageElementCount)", "3")
+
+        // 9. 视频/音频章节：媒体元素也算「有内容」，否则整章会被判空
+        check("只有视频的章节不算空",
+              "\(ChapterRenderStats(textLength: 0, mediaCount: 1).isEmpty)", "false")
+        check("媒体计数不影响图片计数",
+              "\(ChapterRenderStats(mediaCount: 1).imageElementCount)", "0")
+        check("媒体章节加图片仍不算空",
+              "\(ChapterRenderStats(imageCount: 1, mediaCount: 1).isEmpty)", "false")
+        check("媒体计数默认值为 0（向后兼容）",
+              "\(ChapterRenderStats().mediaCount)", "0")
+
+        // 10. CSS 背景图取值：多看视频页把整章内容放在 body 背景上
+        check("无引号背景图地址",
+              CSSBackgroundImage.url(in: "url(../Images/video.webp)") ?? "nil",
+              "../Images/video.webp")
+        check("双引号背景图地址",
+              CSSBackgroundImage.url(in: "url(\"../Images/video.webp\")") ?? "nil",
+              "../Images/video.webp")
+        check("单引号背景图地址",
+              CSSBackgroundImage.url(in: "url('../Images/video.webp')") ?? "nil",
+              "../Images/video.webp")
+        check("背景图地址保留大小写",
+              CSSBackgroundImage.url(in: "url(../Images/Video.webp)") ?? "nil",
+              "../Images/Video.webp")
+        check("background 简写里取第一个 url",
+              CSSBackgroundImage.url(in: "#fff url(bg.webp) no-repeat") ?? "nil", "bg.webp")
+        check("url 前有空格仍可解析",
+              CSSBackgroundImage.url(in: "URL (bg.webp)") ?? "nil", "bg.webp")
+        check("括号内空白被裁掉",
+              CSSBackgroundImage.url(in: "url( bg.webp )") ?? "nil", "bg.webp")
+        check("没有 url 返回空", CSSBackgroundImage.url(in: "none") ?? "nil", "nil")
+        check("空 url 返回空", CSSBackgroundImage.url(in: "url()") ?? "nil", "nil")
+        check("渐变不是图片地址", CSSBackgroundImage.url(in: "linear-gradient(#fff, #000)") ?? "nil", "nil")
+        check("url 与 background-image 大小写无关",
+              CSSBackgroundImage.url(in: "URL(bg.webp)") ?? "nil", "bg.webp")
+        check("取第一个 url 忽略后续",
+              CSSBackgroundImage.url(in: "url(a.webp), url(b.webp)") ?? "nil", "a.webp")
+
+        // 9. HTML 文本清洗（EPUB 简介）
+        check("段落标签转换行",
+              HTMLTextExtractor.plainText(from: "<p>第一段</p><p>第二段</p>"), "第一段\n\n第二段")
+        check("转义后的标签也能去掉",
+              HTMLTextExtractor.plainText(from: "&lt;b&gt;加粗&lt;/b&gt;正文"), "加粗正文")
+        check("行内标签不影响文字",
+              HTMLTextExtractor.plainText(from: "<span style=\"x\">正文</span>继续"), "正文继续")
+        check("script 内容被丢弃",
+              HTMLTextExtractor.plainText(from: "<script>alert(1)</script>正文"), "正文")
+        check("br 变单换行",
+              HTMLTextExtractor.plainText(from: "上行<br/>下行"), "上行\n下行")
+        check("命名实体解码",
+              HTMLTextExtractor.plainText(from: "A&amp;B&nbsp;C"), "A&B C")
+        check("十进制实体解码",
+              HTMLTextExtractor.plainText(from: "&#20013;&#25991;"), "中文")
+        check("十六进制实体解码",
+              HTMLTextExtractor.plainText(from: "&#x4E2D;&#x6587;"), "中文")
+        check("多余空白折叠",
+              HTMLTextExtractor.plainText(from: "  多    空格  "), "多 空格")
+        check("空字符串返回空", HTMLTextExtractor.plainText(from: ""), "")
+        check("只有标签时返回空", HTMLTextExtractor.plainText(from: "<p></p><br/>"), "")
+
+        // 10. EPUB dc:description 解析（真实 OPFParser）
+        func opf(_ description: String?) -> String {
+            let desc = description.map { "<dc:description>\($0)</dc:description>" } ?? ""
+            let xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+              <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+                <dc:title>测试书名</dc:title>
+                <dc:creator>测试作者</dc:creator>
+                \(desc)
+              </metadata>
+              <manifest>
+                <item id="c1" href="Text/c1.xhtml" media-type="application/xhtml+xml"/>
+              </manifest>
+              <spine><itemref idref="c1"/></spine>
+            </package>
+            """
+            let parser = OPFParser()
+            _ = parser.parse(xml: xml)
+            return parser.metadata.summary
+        }
+
+        check("纯文本简介", opf("这是一段简介。"), "这是一段简介。")
+        check("转义 HTML 简介", opf("&lt;p&gt;第一段&lt;/p&gt;&lt;p&gt;第二段&lt;/p&gt;"),
+              "第一段\n\n第二段")
+        check("原始嵌套 HTML 简介", opf("<p>第一段</p><p>第二段</p>"), "第一段\n\n第二段")
+        check("简介里的实体", opf("A&amp;B"), "A&B")
+        check("CDATA 简介", opf("<![CDATA[<p>CDATA 内容</p>]]>"), "CDATA 内容")
+        check("空简介", opf(""), "")
+        check("缺少简介", opf(nil), "")
+
+        let metaParser = OPFParser()
+        _ = metaParser.parse(xml: """
+        <?xml version="1.0" encoding="utf-8"?>
+        <package xmlns="http://www.idpf.org/2007/opf" version="3.0" unique-identifier="bookid">
+          <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+            <dc:title>书名不回归</dc:title>
+            <dc:creator>作者不回归</dc:creator>
+            <dc:publisher>出版社</dc:publisher>
+            <dc:language>zh-CN</dc:language>
+            <dc:identifier>urn:uuid:1234</dc:identifier>
+            <dc:description>简介</dc:description>
+          </metadata>
+          <manifest><item id="c1" href="Text/c1.xhtml" media-type="application/xhtml+xml"/></manifest>
+          <spine><itemref idref="c1"/></spine>
+        </package>
+        """)
+        check("原有标题解析不回归", metaParser.metadata.title, "书名不回归")
+        check("原有作者解析不回归", metaParser.metadata.author, "作者不回归")
+        check("原有出版社解析不回归", metaParser.metadata.publisher, "出版社")
+        check("原有语言解析不回归", metaParser.metadata.language, "zh-CN")
+        check("原有标识解析不回归", metaParser.metadata.identifier, "urn:uuid:1234")
+        check("简介与其它字段共存", metaParser.metadata.summary, "简介")
+        check("spine 不受简介影响", "\(metaParser.spine.count)", "1")
+
+        // 11. 文件大小格式化
+        check("大小 nil", FileSizeFormatter.string(bytes: nil) ?? "nil", "nil")
+        check("大小负数", FileSizeFormatter.string(bytes: -1) ?? "nil", "nil")
+        check("大小 0", FileSizeFormatter.string(bytes: 0) ?? "nil", "0 B")
+        check("大小不足 1K", FileSizeFormatter.string(bytes: 1023) ?? "nil", "1023 B")
+        check("大小整 KB", FileSizeFormatter.string(bytes: 1024) ?? "nil", "1 KB")
+        check("大小 1.5KB", FileSizeFormatter.string(bytes: 1536) ?? "nil", "1.5 KB")
+        check("大小 58MB", FileSizeFormatter.string(bytes: 60_817_408) ?? "nil", "58 MB")
+        check("大小 1.2MB", FileSizeFormatter.string(bytes: 1_258_291) ?? "nil", "1.2 MB")
+
+        // 12. 详情页字段与空状态
+        let beijing = TimeZone(identifier: "Asia/Shanghai")!
+        let added = Date(timeIntervalSince1970: 1_767_225_600)   // 2026-01-01 08:00 +0800
+        let read = Date(timeIntervalSince1970: 1_767_312_000)    // 2026-01-02 08:00 +0800
+
+        let full = BookDetailInfo.build(from: BookDetailInput(
+            formatName: "EPUB",
+            fileSizeBytes: 1_572_864,
+            chapterCount: 3,
+            firstChapterTitle: "第一章 开端",
+            lastChapterTitle: "第三章 结尾",
+            addedDate: added,
+            lastReadDate: read,
+            progress: 0.35,
+            hasStarted: true), timeZone: beijing)
+        check("格式文案", full.formatText, "EPUB")
+        check("文件大小文案", full.fileSizeText, "1.5 MB")
+        check("章节数量文案", full.chapterCountText, "3 章")
+        check("首章", full.firstChapterText, "第一章 开端")
+        check("最新章", full.lastChapterText, "第三章 结尾")
+        check("加入时间", full.addedDateText, "2026年1月1日")
+        check("最近阅读时间", full.lastReadText, "2026年1月2日")
+        check("阅读进度文案", full.progressText, "35%")
+        check("进度比例", String(format: "%.2f", full.progressFraction), "0.35")
+
+        let unread = BookDetailInfo.build(from: BookDetailInput(
+            formatName: "TXT",
+            fileSizeBytes: nil,
+            chapterCount: 0,
+            firstChapterTitle: nil,
+            lastChapterTitle: nil,
+            addedDate: added,
+            lastReadDate: nil,
+            progress: 0,
+            hasStarted: false), timeZone: beijing)
+        check("未阅读文案", unread.progressText, "尚未阅读")
+        check("无阅读记录", unread.lastReadText, "暂无阅读记录")
+        check("无章节文案", unread.chapterCountText, "暂无章节")
+        check("无目录首章", unread.firstChapterText, "暂无目录")
+        check("无目录末章", unread.lastChapterText, "暂无目录")
+        check("大小不可读", unread.fileSizeText, "无法读取")
+        check("未阅读进度为 0", String(format: "%.2f", unread.progressFraction), "0.00")
+
+        let single = BookDetailInfo.build(from: BookDetailInput(
+            formatName: "TXT", fileSizeBytes: 100, chapterCount: 1,
+            firstChapterTitle: "唯一一章", lastChapterTitle: "唯一一章",
+            addedDate: added, lastReadDate: nil, progress: 1, hasStarted: false), timeZone: beijing)
+        check("单章首末相同", single.firstChapterText == single.lastChapterText ? "same" : "diff", "same")
+        check("单章数量", single.chapterCountText, "1 章")
+
+        let blankTitle = BookDetailInfo.build(from: BookDetailInput(
+            formatName: "TXT", fileSizeBytes: 100, chapterCount: 1,
+            firstChapterTitle: "  ", lastChapterTitle: "  ",
+            addedDate: added, lastReadDate: read, progress: 0, hasStarted: true), timeZone: beijing)
+        check("空标题兜底", blankTitle.firstChapterText, "未命名章节")
+        check("已读但 0% 仍算开始", blankTitle.progressText, "0%")
+
+        let clamped = BookDetailInfo.build(from: BookDetailInput(
+            formatName: "TXT", fileSizeBytes: 1, chapterCount: 1,
+            firstChapterTitle: "a", lastChapterTitle: "a",
+            addedDate: added, lastReadDate: read, progress: 1.8, hasStarted: true), timeZone: beijing)
+        check("进度上限截断", clamped.progressText, "100%")
+
+        // 14. 换源候选与同书判断（M18-C3）
+        check("当前来源不能作为候选",
+              "\(RemoteSourceMatchPolicy.isSelectableSource(url: "https://a.com", currentURL: "https://a.com", enabled: true, searchable: true))", "false")
+        check("禁用书源不能作为候选",
+              "\(RemoteSourceMatchPolicy.isSelectableSource(url: "https://b.com", currentURL: "https://a.com", enabled: false, searchable: true))", "false")
+        check("不可搜索书源不能作为候选",
+              "\(RemoteSourceMatchPolicy.isSelectableSource(url: "https://b.com", currentURL: "https://a.com", enabled: true, searchable: false))", "false")
+        check("其他可搜索书源可作为候选",
+              "\(RemoteSourceMatchPolicy.isSelectableSource(url: "https://b.com", currentURL: "https://a.com", enabled: true, searchable: true))", "true")
+        check("大小写与空白不影响来源比对",
+              "\(RemoteSourceMatchPolicy.isSelectableSource(url: " https://A.com ", currentURL: "https://a.com", enabled: true, searchable: true))", "false")
+        check("当前来源识别",
+              "\(RemoteSourceMatchPolicy.isCurrentSource(url: "https://A.com ", currentURL: "https://a.com"))", "true")
+        check("空当前来源不误判",
+              "\(RemoteSourceMatchPolicy.isCurrentSource(url: "https://a.com", currentURL: ""))", "false")
+
+        check("同名同作者判为同一本书",
+              "\(RemoteSourceMatchPolicy.sameBook(title: "斗破苍穹", author: "天蚕土豆", otherTitle: "斗破苍穹", otherAuthor: "天蚕土豆"))", "true")
+        check("书名带标点仍判为同一本",
+              "\(RemoteSourceMatchPolicy.sameBook(title: "斗破苍穹", author: "天蚕土豆", otherTitle: "斗破苍穹（全本）", otherAuthor: "天蚕土豆"))", "true")
+        check("同名不同作者判为不同书",
+              "\(RemoteSourceMatchPolicy.sameBook(title: "斗破苍穹", author: "天蚕土豆", otherTitle: "斗破苍穹", otherAuthor: "某同人作者"))", "false")
+        check("不同书名判为不同书",
+              "\(RemoteSourceMatchPolicy.sameBook(title: "斗破苍穹", author: "天蚕土豆", otherTitle: "武动乾坤", otherAuthor: "天蚕土豆"))", "false")
+        check("作者缺失时只比书名",
+              "\(RemoteSourceMatchPolicy.sameBook(title: "斗破苍穹", author: "", otherTitle: "斗破苍穹", otherAuthor: "天蚕土豆"))", "true")
+        check("作者带「著」不影响比对",
+              "\(RemoteSourceMatchPolicy.sameBook(title: "A", author: "天蚕土豆", otherTitle: "A", otherAuthor: "天蚕土豆著"))", "true")
+        check("未知作者视为缺失",
+              "\(RemoteSourceMatchPolicy.sameBook(title: "A", author: "未知作者", otherTitle: "A", otherAuthor: "天蚕土豆"))", "true")
+        check("目录完整：章数接近可换源",
+              "\(RemoteSourceMatchPolicy.isCatalogComplete(target: 1663, origin: 1655))", "true")
+        check("目录完整：章数更多可换源",
+              "\(RemoteSourceMatchPolicy.isCatalogComplete(target: 3000, origin: 1600))", "true")
+        check("目录被截断（999/1663）拒绝换源",
+              "\(RemoteSourceMatchPolicy.isCatalogComplete(target: 999, origin: 1663))", "false")
+        check("目录为空拒绝换源",
+              "\(RemoteSourceMatchPolicy.isCatalogComplete(target: 0, origin: 100))", "false")
+        check("原章数未知时不拦截",
+              "\(RemoteSourceMatchPolicy.isCatalogComplete(target: 10, origin: 0))", "true")
+        check("只有 exact/normalized 可迁移进度",
+              "\(RemoteSourceMatchPolicy.isConfidentMatch(.exact))\(RemoteSourceMatchPolicy.isConfidentMatch(.normalized))\(RemoteSourceMatchPolicy.isConfidentMatch(.fuzzy))\(RemoteSourceMatchPolicy.isConfidentMatch(.ambiguous))",
+              "truetruefalsefalse")
+
+        // 15. 半屏换源 ViewModel（真实 MultiSourceSearchEngine + 注入搜索器）
+        print("半屏换源（M18-C3）")
+
+        let swA = sampleSource(name: "书源甲", url: "https://switch-a.example")
+        let swB = sampleSource(name: "书源乙", url: "https://switch-b.example")
+        let swC = sampleSource(name: "书源丙", url: "https://switch-c.example")
+        let swD = sampleSource(name: "书源丁", url: "https://switch-d.example")
+        let swOff = sampleSource(name: "停用源", url: "https://switch-off.example", enabled: false)
+
+        let dupHits = [remoteBook("斗破苍穹", author: "天蚕土豆", source: swB,
+                                  chapter: "第1663章 新书大主宰已发"),
+                       remoteBook("斗破苍穹", author: "天蚕土豆", source: swB,
+                                  chapter: "第1663章 新书大主宰已发")]
+        let rematchHits = [remoteBook("斗破苍穹", author: "某同人作者", source: swC)]
+
+        let switchVM = await makeSwitchVM(searcher: { source, _ in
+            switch source.sourceURL {
+            case swB.sourceURL: return dupHits
+            case swC.sourceURL: return rematchHits
+            default: return []
+            }
+        })
+        await switchVM.begin(sources: [swA, swB, swC, swD, swOff])
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let vmPhase = await switchVM.phase
+        check("搜索结束进入完成态", "\(vmPhase)", "completed")
+        let vmTotal = await switchVM.totalCount
+        check("当前来源与停用源不占搜索任务", "\(vmTotal)", "3")
+        let vmDone = await switchVM.completedCount
+        check("完成任务数与任务总数一致", "\(vmDone)", "3")
+        let vmFound = await switchVM.foundCount
+        check("同名不同作者被过滤", "\(vmFound)", "1")
+        let vmRows = await switchVM.rows
+        check("当前来源占一行且置顶", "\(vmRows.count)-\(vmRows.first?.isCurrent ?? false)", "2-true")
+        check("当前来源书名与最新章", "\(vmRows.first?.sourceName ?? "")|\(vmRows.first?.chapterText ?? "")",
+              "书源甲|第1655章 尾声")
+        check("结果只带书源名与最新章节",
+              "\(vmRows.last?.sourceName ?? "")|\(vmRows.last?.chapterText ?? "")",
+              "书源乙|第1663章 新书大主宰已发")
+        check("同一书源同一本书不重复", "\(vmRows.filter { $0.sourceURL == swB.sourceURL }.count)", "1")
+        let vmProgress = await switchVM.progressFraction
+        check("进度分数完整", String(format: "%.2f", vmProgress), "1.00")
+
+        // 搜索页没带最新章节：按需拉目标目录；拉不到显示「暂无章节信息」。
+        let tocHit = [remoteBook("斗破苍穹", author: "天蚕土豆", source: swB, chapter: "")]
+        let tocLoaded = await makeSwitchVM(searcher: { source, _ in
+            source.sourceURL == swB.sourceURL ? tocHit : []
+        }, toc: { _, _ in ["第一章 陨落的天才", "第1663章 新书大主宰已发"] })
+        await tocLoaded.begin(sources: [swA, swB])
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let tocRows = await tocLoaded.rows
+        check("无目录摘要时回落到目标目录最后一章", tocRows.last?.chapterText ?? "",
+              "第1663章 新书大主宰已发")
+
+        let tocFailed = await makeSwitchVM(searcher: { source, _ in
+            [remoteBook("斗破苍穹", author: "天蚕土豆", source: source, chapter: "")]
+        }, toc: { _, _ in throw URLError(.timedOut) })
+        await tocFailed.begin(sources: [swA, swB])
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let failedRows = await tocFailed.rows
+        check("目录取不到时显示暂无章节信息", failedRows.last?.chapterText ?? "", "暂无章节信息")
+
+        // 停止：取消未完成任务，保留已有结果。
+        let slowVM = await makeSwitchVM(searcher: { source, _ in
+            try await Task.sleep(nanoseconds: 1_500_000_000)
+            return [remoteBook("斗破苍穹", author: "天蚕土豆", source: source, chapter: "慢结果")]
+        })
+        await slowVM.begin(sources: [swA, swB, swC])
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        await slowVM.stop()
+        let stopPhase = await slowVM.phase
+        check("停止后状态为已停止", "\(stopPhase)", "stopped")
+
+        // 重新搜索：清空上一轮结果与进度。
+        await switchVM.restart(sources: [swA, swB])
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let restartRows = await switchVM.rows
+        check("重新搜索不混入上一轮结果", "\(restartRows.count)", "2")
+
+        // 只点当前来源：不产生换源。
+        await switchVM.select(restartRows[0]) { _, _ in 999 }
+        let afterCurrent = await switchVM.phase
+        check("点击当前来源不触发换源", "\(afterCurrent)", "completed")
+
+        // 正常换源：成功状态与章节数。
+        await switchVM.select(restartRows[1]) { _, _ in 1663 }
+        let okPhase = await switchVM.phase
+        check("换源成功状态", "\(okPhase)", "switchSucceeded")
+        let okName = await switchVM.switchedSourceName
+        let okCount = await switchVM.switchedChapterCount
+        check("成功后记录来源与章数", "\(okName ?? "")|\(okCount)", "书源乙|1663")
+
+        // 换源失败：保留搜索结果，可重试。
+        let failVM = await makeSwitchVM(searcher: { source, _ in
+            [remoteBook("斗破苍穹", author: "天蚕土豆", source: source,
+                        chapter: "第1663章 新书大主宰已发")]
+        })
+        await failVM.begin(sources: [swA, swB])
+        try? await Task.sleep(nanoseconds: 300_000_000)
+        let failRows = await failVM.rows
+        await failVM.select(failRows[1]) { _, _ in throw RemoteSourceSwitchError.tocEmpty }
+        let failPhase = await failVM.phase
+        check("换源失败状态", "\(failPhase)", "switchFailed")
+        let failText = await failVM.failureText ?? ""
+        checkContains("失败提示保留原书源", failText, "已保留原书源")
+        let failRowCount = await failVM.rows.count
+        check("失败后结果仍可重试", "\(failRowCount)", "2")
+
+        // 没有其他可用书源。
+        let emptyVM = await makeSwitchVM(searcher: { _, _ in [] })
+        await emptyVM.begin(sources: [swA, swOff])
+        let emptyPhase = await emptyVM.phase
+        check("没有候选来源时为失败态", "\(emptyPhase)", "failed")
+        let emptyText = await emptyVM.failureText ?? ""
+        checkContains("没有候选来源的提示", emptyText, "没有其他可用书源")
+
+        // 13. 首末章挑选：跳过封面、封底与前置内容
+        let jianlai = ["剑来", "知我", "剑来", "少年无恙", "浩然天下堪舆图",
+                       "第一卷 笼中雀", "第一章 惊蛰", "第二章 开门",
+                       "第一千二百七十四章 也曾少年思无邪", "封底"]
+        let span = ChapterSpan.resolve(from: jianlai)
+        check("首章跳过前置内容", span.first ?? "nil", "第一章 惊蛰")
+        check("末章跳过封底", span.last ?? "nil", "第一千二百七十四章 也曾少年思无邪")
+
+        let plain = ChapterSpan.resolve(from: ["第一章 起", "第二章 承", "第三章 转"])
+        check("无边界页时取首项", plain.first ?? "nil", "第一章 起")
+        check("无边界页时取末项", plain.last ?? "nil", "第三章 转")
+
+        let unnumbered = ChapterSpan.resolve(from: ["序章", "尾声"])
+        check("没有章节号时取首项", unnumbered.first ?? "nil", "序章")
+        check("没有章节号时取末项", unnumbered.last ?? "nil", "尾声")
+
+        let onlyBoundary = ChapterSpan.resolve(from: ["封面", "封底"])
+        check("全是边界页时回退原始", onlyBoundary.first ?? "nil", "封面")
+        check("全是边界页时末项回退", onlyBoundary.last ?? "nil", "封底")
+
+        let emptySpan = ChapterSpan.resolve(from: [])
+        check("空目录无首章", emptySpan.first ?? "nil", "nil")
+        check("空目录无末章", emptySpan.last ?? "nil", "nil")
+
+        let singleSpan = ChapterSpan.resolve(from: ["第一章 唯一"])
+        check("单章首末相同", (singleSpan.first ?? "") == (singleSpan.last ?? "") ? "same" : "diff", "same")
+
+        check("英文 Chapter 也识别", ChapterSpan.isChapterLike("Chapter 12 The End") ? "yes" : "no", "yes")
+        check("封面被识别为边界页", ChapterSpan.isBoundaryPage("封面") ? "yes" : "no", "yes")
+        check("正文标题不是边界页", ChapterSpan.isBoundaryPage("第一章 惊蛰") ? "yes" : "no", "no")
+
+        // 8. 多张图片对应关系：不同路径必须得到不同资源标识（缓存不串图）
+        let keyA = imageKey("../pic/one.png")
+        let keyB = imageKey("../pic/two.png")
+        check("不同图片得到不同标识", "\(keyA != keyB)", "true")
+        check("同一图片标识稳定", "\(keyA == imageKey("../pic/one.png"))", "true")
+        check("同名不同目录不混用",
+              "\(imageKey("../pic/a.png") != imageKey("../other/a.png"))", "true")
+
+        check("末尾追加不算乱序",
+              "\(RemoteCatalogDiff.longestIncreasingSubsequence([0, 1, 2, 3]).count)", "4")
+        check("交换两章只有一个乱序项",
+              "\(RemoteCatalogDiff.longestIncreasingSubsequence([0, 2, 1]).count)", "2")
+        check("逆序只需保留一个",
+              "\(RemoteCatalogDiff.longestIncreasingSubsequence([2, 1, 0]).count)", "1")
+
+        // 16. 发现页：已启用书源过滤、关键词搜索、置顶排序（M18-E）
+        print("发现页（M18-E）")
+
+        func discoverSource(_ name: String, url: String, group: String = "",
+                            comment: String = "", enabled: Bool = true,
+                            type: Int = 0) -> BookSource {
+            BookSource(id: UUID(), name: name, group: group, sourceURL: url, type: type,
+                       enabled: enabled, enabledExplore: true, exploreURL: "",
+                       searchURL: "https://demo.example/search?q={{key}}", header: "",
+                       comment: comment, weight: 0, lastUpdateTime: 0,
+                       importedAt: Date(), collectionName: nil,
+                       rawJSON: Data("{}".utf8))
+        }
+
+        let srcAlpha = discoverSource("速读谷子", url: "https://alpha.example", group: "精品")
+        let srcBeta = discoverSource("松鹤阅读", url: "https://beta.example", group: "综合", comment: "稳定")
+        let srcGamma = discoverSource("书旗小说", url: "https://gamma.example", group: "精品")
+        let srcOff = discoverSource("已停用源", url: "https://off.example", enabled: false)
+        let srcAudio = discoverSource("听书源", url: "https://audio.example", type: 1)
+        let allSources = [srcAlpha, srcBeta, srcGamma, srcOff, srcAudio]
+
+        let visibleAll = DiscoverSourceCatalog.visibleSources(all: allSources, query: "", pinnedKeys: [])
+        check("只显示已启用文本书源", "\(visibleAll.count)", "3")
+        check("禁用书源不可见", "\(visibleAll.contains { $0.sourceURL == srcOff.sourceURL })", "false")
+        check("非文本书源不可见", "\(visibleAll.contains { $0.sourceURL == srcAudio.sourceURL })", "false")
+        check("保持书源原有顺序",
+              visibleAll.map(\.name).joined(separator: "|"), "速读谷子|松鹤阅读|书旗小说")
+
+        check("按名称搜索",
+              DiscoverSourceCatalog.visibleSources(all: allSources, query: "速读", pinnedKeys: []).map(\.name).joined(separator: "|"),
+              "速读谷子")
+        check("按分组搜索",
+              DiscoverSourceCatalog.visibleSources(all: allSources, query: "精品", pinnedKeys: []).map(\.name).joined(separator: "|"),
+              "速读谷子|书旗小说")
+        check("按备注搜索",
+              DiscoverSourceCatalog.visibleSources(all: allSources, query: "稳定", pinnedKeys: []).map(\.name).joined(separator: "|"),
+              "松鹤阅读")
+        let alphaHits = DiscoverSourceCatalog.visibleSources(
+            all: [discoverSource("Alpha Read", url: "https://x.example")],
+            query: "alpha", pinnedKeys: []).count
+        check("搜索忽略大小写", "\(alphaHits)", "1")
+        let trimmedHits = DiscoverSourceCatalog.visibleSources(
+            all: allSources, query: "  速读  ", pinnedKeys: []).count
+        check("搜索忽略首尾空格", "\(trimmedHits)", "1")
+        let disabledHits = DiscoverSourceCatalog.visibleSources(
+            all: allSources, query: "已停用", pinnedKeys: []).count
+        check("搜索不会搜出禁用书源", "\(disabledHits)", "0")
+        let noHits = DiscoverSourceCatalog.visibleSources(
+            all: allSources, query: "不存在的书源", pinnedKeys: []).count
+        check("没有匹配时为空", "\(noHits)", "0")
+        let clearedHits = DiscoverSourceCatalog.visibleSources(
+            all: allSources, query: "   ", pinnedKeys: []).count
+        check("清空搜索恢复全部", "\(clearedHits)", "3")
+
+        // 置顶：顺序来自置顶记录，未置顶保持原序
+        let pinAlpha = srcAlpha.dedupeKey
+        let pinGamma = srcGamma.dedupeKey
+        let pinnedOnce = DiscoverSourceCatalog.visibleSources(all: allSources, query: "",
+                                                              pinnedKeys: [pinGamma])
+        check("置顶书源排最前", pinnedOnce.map(\.name).joined(separator: "|"),
+              "书旗小说|速读谷子|松鹤阅读")
+        let pinnedTwice = DiscoverSourceCatalog.visibleSources(all: allSources, query: "",
+                                                               pinnedKeys: [pinGamma, pinAlpha])
+        check("多个置顶保持置顶顺序", pinnedTwice.map(\.name).joined(separator: "|"),
+              "书旗小说|速读谷子|松鹤阅读")
+
+        var pins: [String] = []
+        pins = DiscoverPinnedSources.toggled(pinAlpha, in: pins)
+        pins = DiscoverPinnedSources.toggled(pinGamma, in: pins)
+        check("置顶记录保持用户顺序", pins.joined(separator: ","), "\(pinAlpha),\(pinGamma)")
+        pins = DiscoverPinnedSources.toggled(pinAlpha, in: pins)
+        check("再次置顶即取消", pins.joined(separator: ","), pinGamma)
+        check("取消置顶后回到自然顺序",
+              DiscoverSourceCatalog.visibleSources(all: allSources, query: "", pinnedKeys: pins)
+                .map(\.name).joined(separator: "|"),
+              "书旗小说|速读谷子|松鹤阅读")
+        check("置顶键不重复",
+              "\(DiscoverPinnedSources.toggled(pinGamma, in: [pinGamma]).filter { $0 == pinGamma }.count)", "0")
+
+        // 禁用：记录保留、不参与排序；重新启用恢复位置
+        let disabledAlpha = discoverSource("速读谷子", url: "https://alpha.example", enabled: false)
+        let withDisabled = [disabledAlpha, srcBeta, srcGamma]
+        check("置顶书源被禁用后隐藏",
+              DiscoverSourceCatalog.visibleSources(all: withDisabled, query: "", pinnedKeys: [pinAlpha])
+                .map(\.name).joined(separator: "|"),
+              "松鹤阅读|书旗小说")
+        check("禁用不删除置顶记录",
+              DiscoverSourceCatalog.cleanedPinnedKeys([pinAlpha, pinGamma], allSources: withDisabled)
+                .joined(separator: ","),
+              "\(pinAlpha),\(pinGamma)")
+        check("重新启用后恢复置顶位置",
+              DiscoverSourceCatalog.visibleSources(all: allSources, query: "", pinnedKeys: [pinAlpha, pinGamma])
+                .map(\.name).joined(separator: "|"),
+              "速读谷子|书旗小说|松鹤阅读")
+        check("删除书源后清理置顶记录",
+              DiscoverSourceCatalog.cleanedPinnedKeys([pinAlpha, pinGamma], allSources: [srcBeta])
+                .joined(separator: ","), "")
+        check("同名但地址不同的书源各自独立",
+              "\(srcAlpha.dedupeKey != discoverSource("速读谷子", url: "https://alpha2.example").dedupeKey)", "true")
+
+        // 置顶偏好落盘
+        let pinSuite = "M18E-Tests-\(UUID().uuidString)"
+        if let pinDefaults = UserDefaults(suiteName: pinSuite) {
+            DiscoverPinnedSources.save([pinAlpha, pinGamma], to: pinDefaults)
+            check("置顶写入 UserDefaults",
+                  DiscoverPinnedSources.load(from: pinDefaults).joined(separator: ","),
+                  "\(pinAlpha),\(pinGamma)")
+            UserDefaults().removePersistentDomain(forName: pinSuite)
+        }
+
+        // 17. 单书源分类页状态：分类隔离、竞态、禁用即停
+        actor CallLog {
+            private var categoriesCalls = 0
+            private var booksCalls: [String] = []
+            func noteCategories() { categoriesCalls += 1 }
+            func noteBooks(_ name: String) { booksCalls.append(name) }
+            var books: [String] { booksCalls }
+            var categoryCount: Int { categoriesCalls }
+        }
+
+        func browseCategories() -> [BookSourceCategory] {
+            [BookSourceCategory(name: "玄幻", url: "https://demo.example/1"),
+             BookSourceCategory(name: "都市", url: "https://demo.example/2")]
+        }
+
+        let browseLog = CallLog()
+        let browseVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha,
+                                  defaults: UserDefaults(suiteName: "M18E-browse-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in
+                                      await browseLog.noteCategories()
+                                      return browseCategories()
+                                  },
+                                  booksLoader: { category, _, _, _ in
+                                      await browseLog.noteBooks(category.name)
+                                      // 都市故意慢，用来制造「旧请求晚到」的竞态
+                                      if category.name == "都市" {
+                                          try await Task.sleep(nanoseconds: 300_000_000)
+                                      }
+                                      return [RemoteBook(sourceID: srcAlpha.id, name: "书-\(category.name)",
+                                                         author: "作者", kind: "", intro: "",
+                                                         coverURL: "", bookURL: "https://demo.example/b/\(category.name)",
+                                                         lastChapter: "")]
+                                  })
+        }
+        await browseVM.start()
+        let firstCategory = await browseVM.selectedCategory?.name ?? "nil"
+        check("默认选中第一个可请求分类", firstCategory, "玄幻")
+        let firstBooks = await browseVM.books.map(\.name).joined(separator: ",")
+        check("默认分类加载书籍", firstBooks, "书-玄幻")
+
+        // 竞态：先切到慢分类（都市），80ms 后再切回快分类（玄幻），
+        // 慢请求晚到必须被丢弃，最终不能停在旧分类的书上。
+        let slowSwitch = Task { await browseVM.select(BookSourceCategory(name: "都市", url: "https://demo.example/2")) }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        await browseVM.select(BookSourceCategory(name: "玄幻", url: "https://demo.example/1"))
+        let fastBooks = await browseVM.books.map(\.name).joined(separator: ",")
+        check("快分类立即显示", fastBooks, "书-玄幻")
+        _ = await slowSwitch.value
+        try? await Task.sleep(nanoseconds: 100_000_000)
+        let raceBooks = await browseVM.books.map(\.name).joined(separator: ",")
+        check("旧分类结果不覆盖新分类", raceBooks, "书-玄幻")
+        let raceCategory = await browseVM.selectedCategory?.name ?? "nil"
+        check("竞态后选中分类正确", raceCategory, "玄幻")
+        let callList = await browseLog.books
+        // 玄幻(初始) + 都市(切换)；切回玄幻直接恢复分页状态，不再重新请求。
+        check("切回已加载分类不重复请求", "\(callList.count)", "2")
+
+        // 分页状态恢复：切回玄幻时书籍原样回来，页码进度保留
+        let restoredBooks = await browseVM.books.map(\.name).joined(separator: ",")
+        check("切回分类恢复已加载书籍", restoredBooks, "书-玄幻")
+        let restoredHasMore = await MainActor.run { browseVM.hasMore }
+        check("切回分类保留翻页进度", "\(restoredHasMore)", "true")
+
+        // 禁用：停止请求、清空数据
+        await MainActor.run { browseVM.markSourceUnavailable() }
+        let unavailable = await MainActor.run { browseVM.isUnavailable }
+        check("书源禁用后进入不可用状态", "\(unavailable)", "true")
+        await browseVM.select(BookSourceCategory(name: "都市", url: "https://demo.example/2"))
+        let afterDisableCalls = await browseLog.books.count
+        check("禁用后不再发请求", "\(afterDisableCalls)", "2")
+        let clearedBooks = await browseVM.books.count
+        check("禁用后清空书籍", "\(clearedBooks)", "0")
+
+        // 记住上次分类
+        let browseSuite = "M18E-restore-\(UUID().uuidString)"
+        let restoreDefaults = UserDefaults(suiteName: browseSuite)!
+        restoreDefaults.set("都市", forKey: "discover.category.\(srcAlpha.dedupeKey)")
+        let restoreVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha, defaults: restoreDefaults,
+                                  categoriesLoader: { _ in browseCategories() },
+                                  booksLoader: { category, _, _, _ in
+                                      [RemoteBook(sourceID: srcAlpha.id, name: "书-\(category.name)",
+                                                  author: "", kind: "", intro: "", coverURL: "",
+                                                  bookURL: "https://demo.example/b/\(category.name)",
+                                                  lastChapter: "")]
+                                  })
+        }
+        await restoreVM.start()
+        let restoredCategory = await restoreVM.selectedCategory?.name ?? "nil"
+        check("返回同一书源恢复上次分类", restoredCategory, "都市")
+        UserDefaults().removePersistentDomain(forName: browseSuite)
+
+        // 18. 发现页无限滚动分页：逐页追加、去重、并发保护、失败重试、状态隔离
+        actor PageLog {
+            private var pages: [Int] = []
+            func note(_ page: Int) { pages.append(page) }
+            var recorded: [Int] { pages }
+        }
+
+        func pgPageBooks(_ source: BookSource, _ tag: String, from: Int, to: Int) -> [RemoteBook] {
+            (from..<to).map { i in
+                RemoteBook(sourceID: source.id, name: "书-\(tag)-\(i)", author: "作者", kind: "",
+                           intro: "", coverURL: "", bookURL: "https://demo.example/b/\(tag)/\(i)",
+                           lastChapter: "")
+            }
+        }
+
+        let pgPageLog = PageLog()
+        let pgPageVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha,
+                                  defaults: UserDefaults(suiteName: "M18E-page-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in
+                                      [BookSourceCategory(name: "排行", url: "https://demo.example/rank_{{page}}.html")]
+                                  },
+                                  booksLoader: { _, source, page, _ in
+                                      await pgPageLog.note(page)
+                                      switch page {
+                                      case 1: return pgPageBooks(source, "p", from: 0, to: 20)
+                                      case 2: return pgPageBooks(source, "p", from: 20, to: 40)
+                                      case 3: return pgPageBooks(source, "p", from: 40, to: 60)
+                                      default: throw BookSourceServiceError.emptyResult
+                                      }
+                                  })
+        }
+        await pgPageVM.start()
+        let pgPage1Count = await pgPageVM.books.count
+        check("分页第一页加载", "\(pgPage1Count)", "20")
+        let pgPage1HasMore = await pgPageVM.hasMore
+        check("第一页后还有更多", "\(pgPage1HasMore)", "true")
+
+        await pgPageVM.loadMore()
+        let pgPage2Count = await pgPageVM.books.count
+        check("滚动加载第二页", "\(pgPage2Count)", "40")
+        let pgAfterPage2 = await pgPageLog.recorded
+        check("第二页请求页码递增", "\(pgAfterPage2)", "[1, 2]")
+
+        await pgPageVM.loadMore()
+        let pgPage3Count = await pgPageVM.books.count
+        check("继续加载第三页", "\(pgPage3Count)", "60")
+        let pgPage3IDs = await pgPageVM.books.map(\.id)
+        check("逐页追加无重复书籍", "\(Set(pgPage3IDs).count)", "60")
+
+        await pgPageVM.loadMore()
+        let pgEndHasMore = await pgPageVM.hasMore
+        let pgEndCount = await pgPageVM.books.count
+        check("到达最后一页停止", "\(pgEndHasMore)", "false")
+        check("到头时保留已有书籍", "\(pgEndCount)", "60")
+        await pgPageVM.loadMore()
+        let pgFinalCalls = await pgPageLog.recorded
+        check("没有更多后不再发请求", "\(pgFinalCalls)", "[1, 2, 3, 4]")
+
+        // 下一页整页都是已加载过的书（站点重复返回旧内容）→ 去重后判定到头
+        let pgDupLog = PageLog()
+        let pgDupVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha,
+                                  defaults: UserDefaults(suiteName: "M18E-dup-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in
+                                      [BookSourceCategory(name: "重复", url: "https://demo.example/dup_{{page}}.html")]
+                                  },
+                                  booksLoader: { _, source, page, _ in
+                                      await pgDupLog.note(page)
+                                      if page == 1 { return pgPageBooks(source, "d", from: 0, to: 20) }
+                                      return pgPageBooks(source, "d", from: 0, to: 20)
+                                  })
+        }
+        await pgDupVM.start()
+        await pgDupVM.loadMore()
+        let pgDupCount = await pgDupVM.books.count
+        let pgDupHasMore = await pgDupVM.hasMore
+        check("下一页重复书籍去重", "\(pgDupCount)", "20")
+        check("重复页判定没有更多", "\(pgDupHasMore)", "false")
+
+        // 并发保护：快速滑动连续触发只发一次请求
+        let pgSlowLog = PageLog()
+        let pgSlowVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha,
+                                  defaults: UserDefaults(suiteName: "M18E-slow-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in
+                                      [BookSourceCategory(name: "慢页", url: "https://demo.example/slow_{{page}}.html")]
+                                  },
+                                  booksLoader: { _, source, page, _ in
+                                      await pgSlowLog.note(page)
+                                      if page == 1 { return pgPageBooks(source, "s", from: 0, to: 20) }
+                                      if page == 2 {
+                                          try await Task.sleep(nanoseconds: 150_000_000)
+                                          return pgPageBooks(source, "s", from: 20, to: 40)
+                                      }
+                                      throw BookSourceServiceError.emptyResult
+                                  })
+        }
+        await pgSlowVM.start()
+        async let firstLoad = pgSlowVM.loadMore()
+        async let secondLoad = pgSlowVM.loadMore()
+        _ = await (firstLoad, secondLoad)
+        let pgSlowCalls = await pgSlowLog.recorded
+        let pgSlowCount = await pgSlowVM.books.count
+        check("并发触发只请求一次下一页", "\(pgSlowCalls)", "[1, 2]")
+        check("并发下书籍不重复", "\(pgSlowCount)", "40")
+
+        // 失败：保留已有书籍，滚动不自动重试，手动重试恢复
+        let pgFailLog = PageLog()
+        let pgFailVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha,
+                                  defaults: UserDefaults(suiteName: "M18E-fail-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in
+                                      [BookSourceCategory(name: "会挂", url: "https://demo.example/fail_{{page}}.html")]
+                                  },
+                                  booksLoader: { _, source, page, _ in
+                                      await pgFailLog.note(page)
+                                      let page2Tries = await pgFailLog.recorded.filter { $0 == 2 }.count
+                                      if page == 1 { return pgPageBooks(source, "f", from: 0, to: 20) }
+                                      if page == 2 && page2Tries == 1 {
+                                          throw BookSourceServiceError.ruleFailed("网络错误")
+                                      }
+                                      if page == 2 { return pgPageBooks(source, "f", from: 20, to: 40) }
+                                      throw BookSourceServiceError.emptyResult
+                                  })
+        }
+        await pgFailVM.start()
+        await pgFailVM.loadMore()
+        let pgFailCount = await pgFailVM.books.count
+        let pgFailError = await pgFailVM.nextPageError
+        check("下一页失败保留已有书籍", "\(pgFailCount)", "20")
+        check("下一页失败给出重试标记", "\(pgFailError?.isEmpty == false)", "true")
+        await pgFailVM.loadMore()
+        let pgFailCalls = await pgFailLog.recorded
+        check("失败后滚动不自动重试", "\(pgFailCalls)", "[1, 2]")
+        await pgFailVM.retryNextPage()
+        let pgRetryCount = await pgFailVM.books.count
+        let pgRetryError = await pgFailVM.nextPageError
+        check("手动重试成功追加下一页", "\(pgRetryCount)", "40")
+        check("重试成功后清除失败标记", "\(pgRetryError == nil)", "true")
+
+        // 分类隔离：每个分类独立页码，切走再切回恢复进度
+        actor KeyLog {
+            private var keys: [String] = []
+            func note(_ key: String) { keys.append(key) }
+            var recorded: [String] { keys }
+        }
+        let pgIsoLog = KeyLog()
+        let pgIsoVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha,
+                                  defaults: UserDefaults(suiteName: "M18E-iso-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in
+                                      [BookSourceCategory(name: "玄幻", url: "https://demo.example/rank_{{page}}.html"),
+                                       BookSourceCategory(name: "都市", url: "https://demo.example/city_{{page}}.html")]
+                                  },
+                                  booksLoader: { category, source, page, _ in
+                                      await pgIsoLog.note("\(category.name)#\(page)")
+                                      if page > 2 { throw BookSourceServiceError.emptyResult }
+                                      let base = category.name == "玄幻" ? 0 : 100
+                                      let start = base + (page - 1) * 20
+                                      return pgPageBooks(source, category.name, from: start, to: start + 20)
+                                  })
+        }
+        await pgIsoVM.start()
+        await pgIsoVM.loadMore()
+        await pgIsoVM.select(BookSourceCategory(name: "都市", url: "https://demo.example/city_{{page}}.html"))
+        let pgIsoCityCount = await pgIsoVM.books.count
+        check("切换分类显示新分类第一页", "\(pgIsoCityCount)", "20")
+        let pgIsoCityFirst = await pgIsoVM.books.first?.name ?? ""
+        check("新分类是自己的书", pgIsoCityFirst, "书-都市-100")
+        await pgIsoVM.loadMore()
+        let pgIsoCityPage2 = await pgIsoVM.books.count
+        check("新分类独立翻页", "\(pgIsoCityPage2)", "40")
+        await pgIsoVM.select(BookSourceCategory(name: "玄幻", url: "https://demo.example/rank_{{page}}.html"))
+        let pgIsoBackCount = await pgIsoVM.books.count
+        check("切回原分类恢复分页状态", "\(pgIsoBackCount)", "40")
+        await pgIsoVM.loadMore()
+        let pgIsoEndHasMore = await pgIsoVM.hasMore
+        check("恢复后页码接着走", "\(pgIsoEndHasMore)", "false")
+        let pgIsoKeys = await pgIsoLog.recorded
+        check("各分类页码请求独立", "\(pgIsoKeys)", "[\"玄幻#1\", \"玄幻#2\", \"都市#1\", \"都市#2\", \"玄幻#3\"]")
+
+        // 单页分类：地址不随页码变化，不再发无效请求
+        let pgSingleLog = PageLog()
+        let pgSingleVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcAlpha,
+                                  defaults: UserDefaults(suiteName: "M18E-single-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in
+                                      [BookSourceCategory(name: "单页", url: "https://demo.example/all")]
+                                  },
+                                  booksLoader: { _, source, page, _ in
+                                      await pgSingleLog.note(page)
+                                      if page == 1 { return pgPageBooks(source, "one", from: 0, to: 20) }
+                                      throw BookSourceServiceError.emptyResult
+                                  })
+        }
+        await pgSingleVM.start()
+        await pgSingleVM.loadMore()
+        let pgSingleHasMore = await pgSingleVM.hasMore
+        let pgSingleCalls = await pgSingleLog.recorded
+        check("单页分类判定没有更多", "\(pgSingleHasMore)", "false")
+        check("单页分类不发无效请求", "\(pgSingleCalls)", "[1]")
+
+        // 分类为空：不请求书籍
+        let emptyLog = CallLog()
+        let emptyCategoriesVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcBeta,
+                                  defaults: UserDefaults(suiteName: "M18E-empty-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in [] },
+                                  booksLoader: { category, _, _, _ in
+                                      await emptyLog.noteBooks(category.name)
+                                      return []
+                                  })
+        }
+        await emptyCategoriesVM.start()
+        let emptyCategories = await emptyCategoriesVM.categories.count
+        let emptyCalls = await emptyLog.books.count
+        check("没有分类时不请求书籍", "\(emptyCategories)-\(emptyCalls)", "0-0")
+
+        // 分类加载失败：给出失败标记，重试后恢复
+        let flakyLog = CallLog()
+        let flakyVM = await MainActor.run {
+            SourceBrowseViewModel(source: srcGamma,
+                                  defaults: UserDefaults(suiteName: "M18E-flaky-\(UUID().uuidString)")!,
+                                  categoriesLoader: { _ in browseCategories() },
+                                  booksLoader: { category, _, _, _ in
+                                      await flakyLog.noteBooks(category.name)
+                                      if await flakyLog.books.count == 1 {
+                                          throw BookSourceServiceError.ruleFailed("第一次失败")
+                                      }
+                                      return [RemoteBook(sourceID: srcGamma.id, name: "重试成功",
+                                                         author: "", kind: "", intro: "", coverURL: "",
+                                                         bookURL: "https://demo.example/retry",
+                                                         lastChapter: "")]
+                                  })
+        }
+        await flakyVM.start()
+        let failedMessage = await flakyVM.errorMessage ?? ""
+        checkContains("加载失败保留错误信息", failedMessage, "第一次失败")
+        await flakyVM.reload()
+        let retried = await flakyVM.books.map(\.name).joined(separator: ",")
+        check("重试后恢复内容", retried, "重试成功")
+
+        // MARK: - M18-F/G 全局搜索
+
+        print("M18-G 精确匹配")
+
+        // 需求给定的判定表：只有书名或作者「完整等于」搜索词才算命中。
+        let exactCases: [(String, String, String, Bool)] = [
+            ("三体", "三体", "刘慈欣", true),
+            ("三体", "三体全集", "刘慈欣", false),
+            ("三体", "我的三体", "作者A", false),
+            ("三体", "作品A", "三体", true),
+            ("三体", "作品A", "刘慈欣三体", false),
+            ("三体", "三体", "三体", true),
+            ("三体", "三 体", "作者A", true),
+            ("三体", "三体（全集）", "作者A", false)
+        ]
+        for (keyword, title, author, expected) in exactCases {
+            let actual = ExactMatchPolicy.matches(keyword: keyword, title: title, author: author)
+            check("精确匹配｜\(keyword)／\(title)／\(author)", "\(actual)", "\(expected)")
+        }
+
+        check("全角字母与半角等价",
+              "\(ExactMatchPolicy.matches(keyword: "ABC", title: "ＡＢＣ", author: ""))", "true")
+        check("全角标点与半角等价",
+              "\(ExactMatchPolicy.matches(keyword: "三体!", title: "三体！", author: ""))", "true")
+        check("全角数字与半角等价",
+              "\(ExactMatchPolicy.matches(keyword: "第1章", title: "第１章", author: ""))", "true")
+        check("中文句号与半角句号等价",
+              "\(ExactMatchPolicy.matches(keyword: "三体.", title: "三体。", author: ""))", "true")
+        check("首尾空格被忽略",
+              "\(ExactMatchPolicy.matches(keyword: "  三体 ", title: "三体", author: ""))", "true")
+        check("连续空格被忽略",
+              "\(ExactMatchPolicy.matches(keyword: "三   体", title: "三体", author: ""))", "true")
+        check("全角空格被忽略",
+              "\(ExactMatchPolicy.matches(keyword: "三\u{3000}体", title: "三体", author: ""))", "true")
+        check("Unicode 组合字符等价",
+              "\(ExactMatchPolicy.matches(keyword: "café", title: "cafe\u{301}", author: ""))", "true")
+        check("空搜索词不匹配任何书",
+              "\(ExactMatchPolicy.matches(keyword: "   ", title: "三体", author: "刘慈欣"))", "false")
+        check("书名为空不匹配",
+              "\(ExactMatchPolicy.matches(keyword: "三体", title: "", author: "刘慈欣"))", "false")
+        check("作者为空不匹配",
+              "\(ExactMatchPolicy.matches(keyword: "三体", title: "作品A", author: ""))", "false")
+        check("书名作者都不匹配",
+              "\(ExactMatchPolicy.matches(keyword: "三体", title: "作品A", author: "作者B"))", "false")
+        check("数字不会被删掉",
+              "\(ExactMatchPolicy.matches(keyword: "1984", title: "1984", author: ""))", "true")
+        check("数字多一位即不匹配",
+              "\(ExactMatchPolicy.matches(keyword: "1984", title: "19845", author: ""))", "false")
+        check("书名含标点不会被抹平",
+              "\(ExactMatchPolicy.matches(keyword: "三体全集", title: "三体-全集", author: ""))", "false")
+
+        let exactSrc = gSource("精确源", "https://exact.example")
+        let keepHit = gHit("三体", "刘慈欣", source: exactSrc, path: "https://exact.example/1")
+        let dropHit = gHit("三 体（全集）", "作者A", source: exactSrc, path: "https://exact.example/2")
+        let exactKept = ExactMatchPolicy.filter([keepHit, dropHit], keyword: "三体")
+        check("精确过滤只留完整匹配", "\(exactKept.count)", "1")
+        check("过滤后保留来源归属", exactKept.first?.sourceName ?? "", "精确源")
+        check("过滤不改写命中项原始书名", exactKept.first?.book.name ?? "", "三体")
+        check("被过滤项原始文本未被改写", dropHit.book.name, "三 体（全集）")
+        check("空关键词过滤为空结果",
+              "\(ExactMatchPolicy.filter([keepHit], keyword: "  ").count)", "0")
+
+        print("M18-G 搜索范围")
+
+        let gA = gSource("搜索甲", "https://g-a.example")
+        let gB = gSource("搜索乙", "https://g-b.example")
+        let gOff = gSource("停用丙", "https://g-c.example", enabled: false)
+        let gNoRule = gSource("无规则丁", "https://g-d.example", searchURL: "")
+        let gAll = [gA, gB, gOff, gNoRule]
+
+        let allRes = SearchScopeResolver.resolve(.allEnabled, all: gAll)
+        check("默认范围含启用且可搜索的书源", "\(allRes.sources.count)", "2")
+        check("默认范围不含停用书源",
+              allRes.sources.contains { $0.id == gOff.id } ? "含" : "不含", "不含")
+        check("默认范围不含无搜索规则书源",
+              allRes.sources.contains { $0.id == gNoRule.id } ? "含" : "不含", "不含")
+        check("默认范围有效", "\(allRes.isValid)", "true")
+
+        let singleRes = SearchScopeResolver.resolve(.source(gB.id), all: gAll)
+        check("指定书源只返回一条", "\(singleRes.sources.count)", "1")
+        check("指定书源命中正确", singleRes.sources.first?.name ?? "", "搜索乙")
+
+        let disabledRes = SearchScopeResolver.resolve(.source(gOff.id), all: gAll)
+        check("停用书源不产出请求源", "\(disabledRes.sources.count)", "0")
+        check("停用书源给出原因",
+              disabledRes.issue == .sourceDisabled ? "停用" : "无", "停用")
+
+        let missingRes = SearchScopeResolver.resolve(.source(UUID()), all: gAll)
+        check("已删除书源判定失效",
+              missingRes.issue == .sourceMissing ? "已删除" : "无", "已删除")
+
+        let noRuleRes = SearchScopeResolver.resolve(.source(gNoRule.id), all: gAll)
+        check("无搜索规则书源不可用",
+              noRuleRes.issue == .sourceNotSearchable ? "不可搜索" : "无", "不可搜索")
+
+        let emptyRes = SearchScopeResolver.resolve(.allEnabled, all: [gOff])
+        check("没有可用书源时给出原因",
+              emptyRes.issue == .noSources ? "无源" : "无", "无源")
+
+        var renamed = gA
+        renamed.name = "搜索甲-改名"
+        let renamedRes = SearchScopeResolver.resolve(.source(gA.id), all: [renamed])
+        check("书源改名后仍按 ID 命中",
+              "\(renamedRes.sources.count)/\(renamedRes.sources.first?.name ?? "")", "1/搜索甲-改名")
+        check("范围标题跟随最新名称",
+              SearchScopeResolver.title(for: .source(gA.id), all: [renamed]), "搜索甲-改名")
+        check("全部书源标题固定", SearchScopeResolver.title(for: .allEnabled, all: gAll), "全部书源")
+
+        check("删除后范围回收为全部书源",
+              SearchScopeResolver.sanitized(.source(UUID()), all: gAll) == .allEnabled ? "已回收" : "未回收",
+              "已回收")
+        check("书源仍在时范围保持不变",
+              SearchScopeResolver.sanitized(.source(gA.id), all: gAll) == .source(gA.id) ? "保持" : "变了",
+              "保持")
+
+        print("M18-G 多源搜索状态机")
+
+        // 部分失败：DNS 失败的书源单独记录，成功的书源结果照常展示。
+        let partialVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, keyword in
+                if source.id == gA.id { throw URLError(.cannotFindHost) }
+                return [gBook(keyword, "作者", source: source,
+                              path: "https://g-b.example/1", chapter: "第 9 章")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run { partialVM.keyword = "三体"; partialVM.search(sources: [gA, gB]) }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let partialHits = await MainActor.run { partialVM.hits.count }
+        let partialFailed = await MainActor.run { partialVM.failedResults.count }
+        let partialPhase = await MainActor.run { partialVM.phase }
+        let partialChapter = await MainActor.run { partialVM.hits.first?.book.lastChapter ?? "" }
+        let partialReason = await MainActor.run { partialVM.failedResults.first?.failure?.label ?? "" }
+        check("部分成功仍展示结果", "\(partialHits)", "1")
+        check("失败书源单独记录", "\(partialFailed)", "1")
+        check("部分失败不判为失败态", "\(partialPhase)", "finished")
+        check("结果保留最新章节", partialChapter, "第 9 章")
+        check("失败原因可定位", partialReason, "域名解析失败")
+
+        // 全部失败：所有书源都失败时必须能被识别，而不是「没有结果」。
+        let allFailVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { _, _ in
+                throw URLError(.timedOut)
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run { allFailVM.keyword = "超时"; allFailVM.search(sources: [gA, gB]) }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let allFailFlag = await MainActor.run { allFailVM.summary?.allFailed ?? false }
+        let allFailHits = await MainActor.run { allFailVM.hits.count }
+        check("全部失败可识别", "\(allFailFlag)", "true")
+        check("全部失败没有伪造结果", "\(allFailHits)", "0")
+
+        // 精确搜索：本地重投影，不追加网络请求。
+        let exactTracker = SearchConcurrencyTracker()
+        let exactVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, _ in
+                await exactTracker.begin()
+                return [gBook("三体", "刘慈欣", source: source, path: "https://e.example/1"),
+                        gBook("三体全集", "刘慈欣", source: source, path: "https://e.example/2"),
+                        gBook("作品A", "三体", source: source, path: "https://e.example/3")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run { exactVM.keyword = "三体"; exactVM.search(sources: [gA]) }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let exactOffCount = await MainActor.run { exactVM.hits.count }
+        await MainActor.run { exactVM.exactSearch = true }
+        let exactOnCount = await MainActor.run { exactVM.hits.count }
+        let exactHidden = await MainActor.run { exactVM.hiddenByExactCount }
+        let exactCalls = await exactTracker.calls
+        check("精确关闭时保留全部结果", "\(exactOffCount)", "3")
+        check("精确开启只留完整匹配", "\(exactOnCount)", "2")
+        check("精确过滤提示被过滤条数", "\(exactHidden)", "1")
+        check("精确过滤不重新请求网络", "\(exactCalls)", "1")
+        await MainActor.run { exactVM.exactSearch = false }
+        let exactRestored = await MainActor.run { exactVM.hits.count }
+        check("关闭精确恢复全部结果", "\(exactRestored)", "3")
+
+        // 同名词跨书源各自保留，不被合并。
+        let twinVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, _ in
+                [gBook("同名书", "同一个作者", source: source,
+                       path: "https://twin.example/\(source.name)")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run { twinVM.keyword = "同名书"; twinVM.search(sources: [gA, gB]) }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let twinCount = await MainActor.run { twinVM.hits.count }
+        let twinSources = await MainActor.run { Set(twinVM.hits.map(\.sourceName)).count }
+        check("不同书源同名书各自保留", "\(twinCount)", "2")
+        check("两条结果来源不同", "\(twinSources)", "2")
+
+        // 代次校验：慢的旧请求晚到也不能覆盖新搜索。
+        let raceVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, keyword in
+                let slow = keyword == "慢"
+                try await Task.sleep(nanoseconds: slow ? 400_000_000 : 40_000_000)
+                return [gBook("结果-" + keyword, "作者", source: source,
+                              path: "https://race.example/" + keyword)]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run { raceVM.keyword = "慢"; raceVM.search(sources: [gA]) }
+        try? await Task.sleep(nanoseconds: 60_000_000)
+        await MainActor.run { raceVM.keyword = "快"; raceVM.search(sources: [gA]) }
+        try? await Task.sleep(nanoseconds: 700_000_000)
+        let gRaceNames = await MainActor.run { raceVM.hits.map(\.book.name).joined(separator: "|") }
+        let gRacePhase = await MainActor.run { raceVM.phase }
+        let gRaceDone = await MainActor.run { "\(raceVM.completedCount)/\(raceVM.totalCount)" }
+        check("新搜索不被旧结果覆盖", gRaceNames, "结果-快")
+        check("竞态结束后为完成态", "\(gRacePhase)", "finished")
+        check("旧请求不污染进度", gRaceDone, "1/1")
+
+        // 取消：状态停在已取消，不把半成品当成功。
+        let gCancelVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, _ in
+                try await Task.sleep(nanoseconds: 1_000_000_000)
+                return [gBook("不该出现", "", source: source, path: "https://cancel.example/1")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run { gCancelVM.keyword = "取消"; gCancelVM.search(sources: [gA, gB]) }
+        try? await Task.sleep(nanoseconds: 80_000_000)
+        await MainActor.run { gCancelVM.cancel() }
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        let gCancelPhase = await MainActor.run { gCancelVM.phase }
+        let gCancelHits = await MainActor.run { gCancelVM.hits.count }
+        check("取消后状态为已取消", "\(gCancelPhase)", "cancelled")
+        check("取消后没有伪造结果", "\(gCancelHits)", "0")
+
+        // 去重：同词同范围连点只发一轮请求；换关键词才重新搜。
+        let dedupeTracker = SearchConcurrencyTracker()
+        let dedupeVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, keyword in
+                await dedupeTracker.begin()
+                try? await Task.sleep(nanoseconds: 200_000_000)
+                return [gBook(keyword, "作者", source: source, path: "https://dup.example/1")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run {
+            dedupeVM.keyword = "重复"
+            dedupeVM.search(sources: [gA])
+            dedupeVM.search(sources: [gA])
+            dedupeVM.search(sources: [gA])
+        }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let dedupeCalls = await dedupeTracker.calls
+        check("连点只发一次请求", "\(dedupeCalls)", "1")
+        await MainActor.run { dedupeVM.keyword = "换词"; dedupeVM.search(sources: [gA]) }
+        try? await Task.sleep(nanoseconds: 400_000_000)
+        let dedupeCalls2 = await dedupeTracker.calls
+        let dedupeNames = await MainActor.run { dedupeVM.hits.map(\.book.name).joined(separator: "|") }
+        check("换关键词会重新搜索", "\(dedupeCalls2)", "2")
+        check("换关键词结果同步更新", dedupeNames, "换词")
+
+        // 停用 / 删除的书源即使被硬塞进来也不发起请求。
+        let offTracker = SearchConcurrencyTracker()
+        let offVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, keyword in
+                await offTracker.begin()
+                return [gBook(keyword, "", source: source, path: "https://off.example/1")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run { offVM.keyword = "停用"; offVM.search(sources: [gOff]) }
+        try? await Task.sleep(nanoseconds: 150_000_000)
+        let offCalls = await offTracker.calls
+        let offPhase = await MainActor.run { offVM.phase }
+        check("停用书源不发起请求", "\(offCalls)", "0")
+        check("不可搜索时保持未搜索态", "\(offPhase)", "idle")
+
+        // 指定范围只请求一个书源。
+        let singleTracker = SearchConcurrencyTracker()
+        let singleVM = await MainActor.run {
+            GlobalSearchViewModel(searcher: { source, keyword in
+                await singleTracker.begin()
+                return [gBook(keyword, "作者", source: source, path: "https://single.example/1")]
+            }, maxConcurrent: { 2 })
+        }
+        await MainActor.run {
+            singleVM.keyword = "单源"
+            singleVM.scope = .source(gB.id)
+            singleVM.search(sources: SearchScopeResolver.resolve(.source(gB.id), all: gAll).sources)
+        }
+        try? await Task.sleep(nanoseconds: 250_000_000)
+        let singleCalls = await singleTracker.calls
+        let singleNames = await MainActor.run { Set(singleVM.hits.map(\.sourceName)) }
+        check("指定范围只请求一个书源", "\(singleCalls)", "1")
+        check("指定范围结果只来自该书源", singleNames.joined(separator: ","), "搜索乙")
+
+        // 清空输入：结果、关键词、状态一起归零，不留上一次的残留。
+        await MainActor.run { singleVM.keyword = ""; singleVM.reset() }
+        let resetPhase = await MainActor.run { singleVM.phase }
+        let resetHits = await MainActor.run { singleVM.hits.count }
+        let resetKeyword = await MainActor.run { singleVM.appliedKeyword }
+        check("清空后回到未搜索态", "\(resetPhase)", "idle")
+        check("清空后结果清空", "\(resetHits)", "0")
+        check("清空后不再持有旧关键词", resetKeyword, "")
+
+        // ===== 阶段 F：书源批量管理 =====
+        print("阶段 F 书源批量管理")
+
+        func fSource(_ name: String, _ url: String, enabled: Bool = true) -> BookSource {
+            let object: [String: Any] = [
+                "bookSourceName": name,
+                "bookSourceUrl": url,
+                "searchUrl": "https://batch-search.example/q={{key}}",
+                "ruleSearch": ["bookList": "//div[@class='item']", "name": "//h3/text()"],
+                "ruleToc": ["chapterList": "//ul/li"],
+                "ruleContent": ["content": "//div[@id='content']/text()"],
+                "header": "{\"User-Agent\":\"UA-Test\"}",
+                "jsLib": "function sign(input) { return input; }",
+            ]
+            let rawJSON = (try? JSONSerialization.data(withJSONObject: object)) ?? Data()
+            return BookSource(id: UUID(), name: name, group: "批量组", sourceURL: url, type: 0,
+                              enabled: enabled, enabledExplore: true, exploreURL: "",
+                              searchURL: "https://batch-search.example/q={{key}}",
+                              header: "", comment: "", weight: 0, lastUpdateTime: 0,
+                              importedAt: Date(), collectionName: nil, rawJSON: rawJSON)
+        }
+
+        let batchDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("bs-batch-\(UUID().uuidString)", isDirectory: true)
+
+        let batchResult = await MainActor.run { () -> (BookSourceStore, BookSource, BookSource, BookSource, BookSource) in
+            let store = BookSourceStore(directory: batchDir)
+            let s1 = fSource("批量一", "https://f1.example")
+            let s2 = fSource("批量二", "https://f2.example", enabled: false)
+            let s3 = fSource("批量三", "https://f3.example")
+            let s4 = fSource("批量四", "https://f4.example")
+            store.apply(candidates: [s1, s2, s3, s4], policy: .skip)
+            check("批量测试前置数量", "\(store.sources.count)", "4")
+
+            // 批量启用：混合状态里只改禁用的那条，未选中的不动。
+            let enabledChanged = store.setEnabled(true, for: [s1.id, s2.id, s4.id])
+            check("批量启用只改禁用项", "\(enabledChanged)", "1")
+            check("批量启用生效", "\(store.source(id: s2.id)?.enabled ?? true)", "true")
+            check("批量启用不影响未选中", "\(store.source(id: s3.id)?.enabled ?? false)", "true")
+
+            // 批量禁用：未选中的保持启用。
+            let disabledChanged = store.setEnabled(false, for: [s1.id, s2.id])
+            check("批量禁用数量", "\(disabledChanged)", "2")
+            check("批量禁用生效", "\(store.source(id: s1.id)?.enabled ?? true)", "false")
+            check("批量禁用不影响未选中", "\(store.source(id: s4.id)?.enabled ?? false)", "true")
+
+            // 批量删除：只删选中的，未选中的书源与其配置保留。
+            store.delete(ids: [s1.id, s2.id])
+            check("批量删除移除选中项",
+                  "\(store.sources.contains { $0.id == s1.id } || store.sources.contains { $0.id == s2.id })",
+                  "false")
+            check("批量删除不影响未选中", "\(store.sources.count)", "2")
+
+            // 批量导出所选：字段必须完整且能重新导入。
+            let selected = store.sources.filter { $0.id == s3.id || $0.id == s4.id }
+            let data = (try? BookSourceMaintenance.exportData(sources: selected)) ?? Data()
+            let text = String(data: data, encoding: .utf8) ?? ""
+            checkContains("批量导出保留搜索规则", text, "bookList")
+            checkContains("批量导出保留目录规则", text, "chapterList")
+            checkContains("批量导出保留正文规则", text, "content")
+            checkContains("批量导出保留请求头", text, "UA-Test")
+            checkContains("批量导出保留 jsLib", text, "function sign")
+            let reimported = try? BookSourceParser.parse(data: data, origin: "batch-export.json")
+            check("批量导出可重新导入",
+                  "\(reimported?.sources.filter(\.isUsable).count ?? 0)", "2")
+
+            // 重新导入后落库：原有书源按去重键跳过，不产生重复数据。
+            let roundTrip = reimported?.sources.filter(\.isUsable).map { item in
+                BookSource(id: UUID(), name: item.name, group: item.group, sourceURL: item.sourceURL,
+                           type: item.type, enabled: item.enabled, enabledExplore: true,
+                           exploreURL: "", searchURL: item.sourceURL, header: "", comment: "",
+                           weight: 0, lastUpdateTime: 0, importedAt: Date(),
+                           collectionName: nil, rawJSON: item.rawJSON)
+            } ?? []
+            let outcome = store.apply(candidates: roundTrip, policy: .skip)
+            check("导出再导入不产生重复", outcome.summary, "跳过重复 2。")
+
+            return (store, s1, s2, s3, s4)
+        }
+        storeFlushAndCleanup: do {
+            let (store, s1, s2, s3, s4) = batchResult
+            store.flush()
+            // 启用 / 禁用批量操作必须真正落盘：新实例读出来状态一致。
+            let reloaded = BookSourceStore(directory: batchDir)
+            check("批量禁用状态已持久化",
+                  "\(reloaded.sources.first { $0.id == s3.id }?.enabled ?? false)", "true")
+            check("批量删除已持久化",
+                  "\(reloaded.sources.contains { $0.id == s1.id || $0.id == s2.id })", "false")
+        }
+        try? FileManager.default.removeItem(at: batchDir)
+
+        // 批量删除提示：写清数量、书籍保留与进度不变。
+        let batchMessage = BookSourceBatchOperations.deletionMessage(
+            sourceNames: ["批量三", "批量四"], remoteBookCount: 3)
+        checkContains("批量删除提示说明数量", batchMessage, "2 个书源")
+        checkContains("批量删除提示说明书籍保留", batchMessage, "3 本")
+        checkContains("批量删除提示说明进度不变", batchMessage, "阅读进度不变")
+        let singleBatchMessage = BookSourceBatchOperations.deletionMessage(
+            sourceNames: ["批量三"], remoteBookCount: 0)
+        checkContains("单条批量删除提示用书名", singleBatchMessage, "《批量三》")
+        checkContains("无书架书籍时的说明", singleBatchMessage, "没有来自")
+
+        // 多选集合语义：与界面共用 BookSourceBatchOperations 的实现。
+        let idA = UUID()
+        let idB = UUID()
+        let idC = UUID()
+        check("多选切换选中", "\(BookSourceBatchOperations.toggledSelection(current: [], id: idA).contains(idA))", "true")
+        check("多选切换取消", "\(BookSourceBatchOperations.toggledSelection(current: [idA], id: idA).isEmpty)", "true")
+        let allIDs = [idA, idB, idC]
+        check("全选包含全部可见项",
+              "\(BookSourceBatchOperations.isAllSelected(current: BookSourceBatchOperations.selectAll(current: [], visibleIDs: allIDs), visibleIDs: allIDs))",
+              "true")
+        check("取消全选清空可见项",
+              "\(BookSourceBatchOperations.deselectAll(current: Set(allIDs), visibleIDs: allIDs).isEmpty)",
+              "true")
+        check("部分选中不算全选",
+              "\(BookSourceBatchOperations.isAllSelected(current: [idA], visibleIDs: allIDs))",
+              "false")
+        check("空列表不算全选",
+              "\(BookSourceBatchOperations.isAllSelected(current: [], visibleIDs: []))",
+              "false")
+        check("清理失效选中",
+              "\(BookSourceBatchOperations.prunedSelection(current: [idA, idB, idC], existingIDs: [idB]).count)",
+              "1")
+
+        // 批量检测结果汇总：区分通过 / 失败 / 不支持，并按归因统计失败原因。
+        let stageKeys = ["json", "categories", "books", "cover", "search", "detail", "toc", "content"]
+        func fStage(_ key: String, _ status: DiagnosticStage.Status, reason: String? = nil) -> DiagnosticStage {
+            DiagnosticStage(key: key, title: key, status: status, detail: "细节",
+                            count: 0, milliseconds: 0, reason: reason)
+        }
+        func fReport(_ name: String, stages: [DiagnosticStage]) -> SourceDiagnosticReport {
+            SourceDiagnosticReport(sourceID: name, name: name, sourceURL: "https://\(name).example",
+                                   exploreKind: "无", jsLibBytes: 0, stages: stages)
+        }
+        let detectSummary = BookSourceBatchOperations.detectSummary(reports: [
+            fReport("全过源", stages: stageKeys.map { fStage($0, .pass) }),
+            fReport("超时源", stages: stageKeys.map {
+                fStage($0, $0 == "search" ? .fail : .pass, reason: "timeout")
+            }),
+            fReport("被拦源", stages: stageKeys.map {
+                fStage($0, $0 == "json" ? .pass : ($0 == "books" ? .fail : .skip), reason: "blocked")
+            }),
+            fReport("空配置源", stages: stageKeys.map { fStage($0, .skip) }),
+        ])
+        check("汇总总数", "\(detectSummary.total)", "4")
+        check("汇总通过数", "\(detectSummary.allPassed)", "1")
+        check("汇总失败数", "\(detectSummary.failed)", "2")
+        check("汇总不支持数", "\(detectSummary.notSupported)", "1")
+        check("失败归因统计超时", "\(detectSummary.reasonCounts["timeout"] ?? 0)", "1")
+        check("失败归因统计拦截", "\(detectSummary.reasonCounts["blocked"] ?? 0)", "1")
+        check("归因中文标签超时", BookSourceBatchOperations.reasonLabel("timeout"), "超时")
+        check("归因中文标签拦截", BookSourceBatchOperations.reasonLabel("blocked"), "站点拒绝访问")
+        check("归因中文标签兜底", BookSourceBatchOperations.reasonLabel("unknown-x"), "其他异常")
+        checkContains("汇总一行说明含通过数", BookSourceBatchOperations.summaryLine(detectSummary), "通过 1")
+        checkContains("汇总一行说明含总数", BookSourceBatchOperations.summaryLine(detectSummary), "共 4")
+        checkContains("汇总一行说明含未检完", BookSourceBatchOperations.summaryLine(detectSummary, unfinished: 1), "未检完 1")
+
+        // MARK: 替换净化引擎（TextPurifierEngine）
+
+        func rule(_ find: String,
+                  _ replacement: String,
+                  matchType: ReplacementMatchType = .plainText,
+                  name: String = "测试规则") -> ReplacementRulePayload {
+            ReplacementRulePayload(id: UUID(),
+                                   name: name,
+                                   findText: find,
+                                   replacementText: replacement,
+                                   matchType: matchType,
+                                   scope: .global,
+                                   bookID: nil,
+                                   orderIndex: 0,
+                                   updatedAt: Date())
+        }
+
+        // 《斗破苍穹》场景：段落以字面量 &emsp; 实体开头。
+        func doupoChapter(paragraphs: Int) -> String {
+            var lines = ["第一章 陨落的天才"]
+            for i in 0..<paragraphs {
+                lines.append("&emsp;&emsp;萧炎看着面前的一切，面色渐渐凝重。第\(i)段，斗气大陆风起云涌。")
+            }
+            return lines.joined(separator: "\n")
+        }
+
+        // 1) &emsp;&emsp; 删除规则
+        let emspOutcome = TextPurifierEngine(rules: [rule("&emsp;&emsp;", "")]).apply(to: doupoChapter(paragraphs: 55))
+        check("emsp规则不再卡死：匹配数", "\(emspOutcome.matchCount)", "55")
+        check("emsp规则不再卡死：实体清除", "\((emspOutcome.text as NSString).range(of: "&emsp;").location == NSNotFound)", "true")
+        checkContains("emsp规则：正文保留", emspOutcome.text, "陨落的天才")
+
+        // 2) 单个 &emsp; 与 3) 连续多个 &emsp;
+        let purSingle = TextPurifierEngine(rules: [rule("&emsp;", "　")]).apply(to: "&emsp;正文")
+        check("单个emsp替换", purSingle.text, "　正文")
+        let purMany = TextPurifierEngine(rules: [rule("&emsp;", "")]).apply(to: String(repeating: "&emsp;", count: 500) + "正文")
+        check("连续500个emsp清除", "\(purMany.text.hasSuffix("正文") && !purMany.text.contains("&emsp;"))", "true")
+
+        // 4) 普通中文文本不受影响
+        let untouched = TextPurifierEngine(rules: [rule("&emsp;&emsp;", "")]).apply(to: "这一段没有任何实体标记的中文正文。")
+        check("普通中文原样保留", untouched.text, "这一段没有任何实体标记的中文正文。")
+        check("普通中文匹配数为0", "\(untouched.matchCount)", "0")
+
+        // 6) 空替换规则自动跳过
+        let emptyRule = TextPurifierEngine(rules: [rule("", "x"), rule("&emsp;", "")]).apply(to: "&emsp;正文")
+        check("空规则被跳过", emptyRule.text, "正文")
+
+        // 7) 无效正则安全处理：正文原样，带错误提示
+        let badRegex = TextPurifierEngine(rules: [rule("a(b", "x", matchType: .regularExpression)]).apply(to: "原始正文")
+        check("无效正则正文原样", badRegex.text, "原始正文")
+        checkContains("无效正则有错误提示", badRegex.errorMessage ?? "", "正则语法错误")
+
+        // 8) 多条替换规则按顺序执行
+        let multi = TextPurifierEngine(rules: [rule("甲", "乙"), rule("乙", "丙")]).apply(to: "甲丁")
+        check("多条规则顺序执行", multi.text, "丙丁")
+
+        // 9) 互相冲突 / 自引用的替换规则不无限循环
+        //    a→ab（替换结果包含查找内容）、ab→a、x→xx 三种组合都必须终止。
+        let grow = TextPurifierEngine(rules: [rule("a", "ab")]).apply(to: "aaaa")
+        check("自增长规则终止", "\(grow.text)", "abababab")
+        let shrink = TextPurifierEngine(rules: [rule("ab", "a")]).apply(to: "aabb")
+        check("自缩短规则终止", "\(shrink.text.count > 0)", "true")
+        let selfRef = TextPurifierEngine(rules: [rule("x", "xx")]).apply(to: String(repeating: "x", count: 5000))
+        check("自引用规则受上限保护", "\(selfRef.errorMessage == nil)", "true")
+
+        // 正则路径：空匹配模式不循环，替换模板生效
+        let emptyMatch = TextPurifierEngine(rules: [rule("a*", "[\\(0)]", matchType: .regularExpression)]).apply(to: "abc")
+        check("正则空匹配安全", emptyMatch.text, "[(0)][(0)]b[(0)]c[(0)]")
+        let literalRegex = TextPurifierEngine(rules: [rule("&emsp;&emsp;", "", matchType: .regularExpression)]).apply(to: "&emsp;&emsp;正文")
+        check("正则emsp字面量", literalRegex.text, "正文")
+
+        // 10) 性能：1万 / 5万 / 10万 / 20万字符，&emsp;&emsp; 删除规则。
+        //     单遍线性实现下应远低于 1 秒；超时/匹配上限保护兜底。
+        for size in [10_000, 50_000, 100_000, 200_000] {
+            let paragraphCount = size / 50
+            let big = doupoChapter(paragraphs: paragraphCount)
+            let t0 = Date()
+            let outcome = TextPurifierEngine(rules: [rule("&emsp;&emsp;", "")]).apply(to: big)
+            let ms = Date().timeIntervalSince(t0) * 1000
+            check("净化性能 \(size) 字符",
+                  "\(outcome.matchCount > 0 && ms < 1000)",
+                  "true")
+            print("      ↳ \(size) 字符，\(outcome.matchCount) 处替换，耗时 \(String(format: "%.1f", ms))ms")
+        }
+
+        // 净化失败保留原文：正则路径超时返回原始正文（用超长文本触发正则长度上限）
+        let overLimit = TextPurifierEngine(rules: [rule("&emsp;&emsp;", "", matchType: .regularExpression)])
+            .apply(to: String(repeating: "&emsp;萧炎", count: 40_000))
+        checkContains("超长文本正则跳过并保留原文", overLimit.errorMessage ?? "", "文本过长")
+        check("超长文本未净化但保留", "\(overLimit.text.contains("萧炎"))", "true")
+
+        // ===== 章节标题去重（RemoteChapterMapper，斗破苍穹场景）=====
+        let dedupTitle = "第一章 陨落的天才"
+        func dedup(_ body: String, title: String = dedupTitle) -> String {
+            RemoteChapterMapper.strippingDuplicateTitle(from: body, title: title)
+        }
+        // 正文开头相同标题 → 删除（阅读器自己会插入标题）
+        check("去重：开头相同标题", dedup("第一章 陨落的天才\n萧炎望着天空。"), "萧炎望着天空。")
+        // 开头两次相同标题 → 全删
+        check("去重：两次相同标题", dedup("第一章 陨落的天才\n第一章 陨落的天才\n萧炎望着天空。"), "萧炎望着天空。")
+        // 序号与章名拆两行 → 拼接匹配删除
+        check("去重：标题拆两行", dedup("第一章\n陨落的天才\n萧炎望着天空。"), "萧炎望着天空。")
+        // 全角空格 / 不同空格 / HTML 实体 / 标签
+        check("去重：全角空格", dedup("第一章　陨落的天才\n萧炎望着天空。"), "萧炎望着天空。")
+        check("去重：HTML实体", dedup("&emsp;第一章&nbsp;陨落的天才\n萧炎望着天空。"), "萧炎望着天空。")
+        check("去重：标题含标签", dedup("<h1>第一章 陨落的天才</h1>\n萧炎望着天空。"), "萧炎望着天空。")
+        check("去重：全角数字", dedup("第１章　陨落的天才\n萧炎望着天空。", title: "第1章 陨落的天才"), "萧炎望着天空。")
+        check("去重：半角冒号", dedup("第一章:陨落的天才\n萧炎望着天空。", title: "第一章：陨落的天才"), "萧炎望着天空。")
+        // 标题前空白行 → 跳过空白正确识别
+        check("去重：标题前空白行", dedup("\n\n  \n第一章 陨落的天才\n萧炎望着天空。"), "萧炎望着天空。")
+        // 防误删：部分相似 / 仅章节号相同 / 中段同名 / 无标题
+        check("保留：部分相似", dedup("第一章 陨落的天才萧炎\n萧炎望着天空。"), "第一章 陨落的天才萧炎\n萧炎望着天空。")
+        check("保留：仅章节号相同", dedup("第一章 萧炎出世\n萧炎望着天空。"), "第一章 萧炎出世\n萧炎望着天空。")
+        check("保留：中段标题", dedup("萧炎望着天空。\n第一章 陨落的天才\n继续。"), "萧炎望着天空。\n第一章 陨落的天才\n继续。")
+        check("保留：无标题正文", dedup("萧炎望着天空。\n继续。"), "萧炎望着天空。\n继续。")
+        check("保留：空标题", dedup("第一章 陨落的天才\n正文", title: "  "), "第一章 陨落的天才\n正文")
+
+        // ===== 19. 书籍删除隔离（P0 数据安全）=====
+        // 背景：远程书 storedFileName 为空串，删除时 storedURL 会解析成整个书库目录，
+        // 一删就把所有本地书文件 + 全部封面一起删掉。这里验证路径安全层与数据库删除隔离。
+        print("\n—— 19. 书籍删除隔离 ——")
+
+        // 19a. 文件路径安全校验：非法/越界文件名一律拒绝生成删除路径
+        let safetyRoot = URL(fileURLWithPath: "/tmp/delete-test-library", isDirectory: true)
+        check("安全层：远程书拒绝删除文件", "\(BookFilePathSafety.storedFileDeletionURL(storedFileName: "", isRemote: true, libraryRoot: safetyRoot) == nil)", "true")
+        check("安全层：空文件名拒绝（旧 Bug 场景）", "\(BookFilePathSafety.storedFileDeletionURL(storedFileName: "", isRemote: false, libraryRoot: safetyRoot) == nil)", "true")
+        check("安全层：上级目录引用拒绝", "\(BookFilePathSafety.storedFileDeletionURL(storedFileName: "../escape.txt", isRemote: false, libraryRoot: safetyRoot) == nil)", "true")
+        check("安全层：子路径拒绝", "\(BookFilePathSafety.storedFileDeletionURL(storedFileName: "sub/x.txt", isRemote: false, libraryRoot: safetyRoot) == nil)", "true")
+        check("安全层：家目录展开拒绝", "\(BookFilePathSafety.storedFileDeletionURL(storedFileName: "~/.zshrc", isRemote: false, libraryRoot: safetyRoot) == nil)", "true")
+        check("安全层：合法文件名放行", "\(BookFilePathSafety.storedFileDeletionURL(storedFileName: "uuid.txt", isRemote: false, libraryRoot: safetyRoot)?.lastPathComponent ?? "")", "uuid.txt")
+        check("安全层：封面越界名拒绝", "\(BookFilePathSafety.coverDeletionURL(coverFileName: "../x.jpg", coversRoot: safetyRoot) == nil)", "true")
+        check("安全层：封面空名拒绝", "\(BookFilePathSafety.coverDeletionURL(coverFileName: "", coversRoot: safetyRoot) == nil)", "true")
+        check("安全层：封面合法名放行", "\(BookFilePathSafety.coverDeletionURL(coverFileName: "uuid.jpg", coversRoot: safetyRoot)?.lastPathComponent ?? "")", "uuid.jpg")
+
+        // 19b. 数据库删除隔离：SwiftData 内存库 + 真实 LibraryStore
+        await MainActor.run {
+            do {
+                let schema = Schema([Book.self, Bookmark.self, Highlight.self, ReadingProgress.self, ReplacementRule.self])
+                let container = try ModelContainer(for: schema, configurations: ModelConfiguration(isStoredInMemoryOnly: true))
+                let context = ModelContext(container)
+                context.autosaveEnabled = false
+                BookFileStore.reset()
+
+                func shelf(_ title: String, _ format: BookFormat, origin: BookOrigin, source: String) -> Book {
+                    let book = Book(title: title,
+                                    fileName: origin == .remote ? "" : "\(title).\(format.fileExtension)",
+                                    storedFileName: origin == .remote ? "" : "\(UUID().uuidString).\(format.fileExtension)",
+                                    format: format,
+                                    origin: origin)
+                    book.publisher = source
+                    context.insert(book)
+                    context.insert(ReadingProgress(bookID: book.id, chapterIndex: 1))
+                    context.insert(Bookmark(bookID: book.id, chapterIndex: 0, pageIndex: 0, location: 0, chapterTitle: "章一", previewText: "文"))
+                    context.insert(ReplacementRule(name: "r-\(title)-\(source)", findText: "a", replacementText: "b",
+                                                   scope: .currentBook, bookID: book.id.uuidString))
+                    return book
+                }
+
+                func count(origin: BookOrigin? = nil, format: BookFormat? = nil, title: String? = nil) -> Int {
+                    let all = (try? context.fetch(FetchDescriptor<Book>())) ?? []
+                    return all.filter { book in
+                        (origin == nil || book.origin == origin) &&
+                        (format == nil || book.format == format) &&
+                        (title == nil || book.title == title)
+                    }.count
+                }
+                func countModel<T: PersistentModel>(_ type: T.Type) -> Int {
+                    (try? context.fetch(FetchDescriptor<T>()))?.count ?? 0
+                }
+
+                // 测试数据：3 本地 TXT + 3 本地 EPUB + 5 本在线（含同名对）
+                let txtDoupo = shelf("斗破苍穹", .txt, origin: .local, source: "本地")
+                shelf("平凡的世界", .txt, origin: .local, source: "本地")
+                shelf("三体", .txt, origin: .local, source: "本地")
+                shelf("斗破苍穹", .epub, origin: .local, source: "本地")
+                shelf("明朝那些事儿", .epub, origin: .local, source: "本地")
+                let epubHuozhe = shelf("活着", .epub, origin: .local, source: "本地")
+                let remoteDoupoA = shelf("斗破苍穹", .remote, origin: .remote, source: "书源A")
+                let remoteDoupoB = shelf("斗破苍穹", .remote, origin: .remote, source: "书源B")
+                let remoteFanren = shelf("凡人修仙传", .remote, origin: .remote, source: "书源A")
+                shelf("三体", .remote, origin: .remote, source: "书源B")
+                shelf("诡秘之主", .remote, origin: .remote, source: "书源C")
+
+                let beforeRules = countModel(ReplacementRule.self) // 11 本书规则 + 1 全局
+                context.insert(ReplacementRule(name: "global", findText: "a", replacementText: "b", scope: .global))
+                try context.save()
+
+                check("初始：本地 TXT 数量", "\(count(origin: .local, format: .txt))", "3")
+                check("初始：本地 EPUB 数量", "\(count(origin: .local, format: .epub))", "3")
+                check("初始：在线书籍数量", "\(count(origin: .remote))", "5")
+                check("初始：阅读进度数量", "\(countModel(ReadingProgress.self))", "11")
+                check("初始：书签数量", "\(countModel(Bookmark.self))", "11")
+                check("初始：替换规则数量", "\(countModel(ReplacementRule.self))", "12")
+
+                // 删除一本在线书：只允许影响这一本书
+                LibraryStore.delete(remoteDoupoA, context: context)
+                check("删在线书：在线数量 5→4", "\(count(origin: .remote))", "4")
+                check("删在线书：本地 TXT 全部保留", "\(count(origin: .local, format: .txt))", "3")
+                check("删在线书：本地 EPUB 全部保留", "\(count(origin: .local, format: .epub))", "3")
+                check("删在线书：其他在线书保留（同名不同源）", "\(count(origin: .remote, title: "斗破苍穹"))", "1")
+                check("删在线书：与本地同名 TXT 保留", "\(count(origin: .local, format: .txt, title: "斗破苍穹"))", "1")
+                check("删在线书：与本地同名 EPUB 不受影响", "\(count(origin: .local, format: .epub, title: "斗破苍穹"))", "1")
+                check("删在线书：进度只剩该书", "\(countModel(ReadingProgress.self))", "10")
+                check("删在线书：书签只剩该书", "\(countModel(Bookmark.self))", "10")
+                check("删在线书：书籍规则删除 1 条", "\(countModel(ReplacementRule.self))", "11")
+                let globalAlive = ((try? context.fetch(FetchDescriptor<ReplacementRule>())) ?? [])
+                    .contains { $0.scopeRaw == ReplacementScope.global.rawValue }
+                check("删在线书：全局规则保留", "\(globalAlive)", "true")
+                check("删在线书：文件清理只针对该书", "\(BookFileStore.deletedBookIDs)", "[\(remoteDoupoA.id)]")
+                let doupoBAlive = (try? context.fetch(FetchDescriptor<Book>()))?.contains { $0 === remoteDoupoB } ?? false
+                check("删在线书：书源B的同名书仍在", "\(doupoBAlive)", "true")
+
+                // 删除一本本地 TXT：其他本地书与其他在线书不受影响
+                LibraryStore.delete(txtDoupo, context: context)
+                check("删TXT：本地 TXT 3→2", "\(count(origin: .local, format: .txt))", "2")
+                check("删TXT：在线数量不变", "\(count(origin: .remote))", "4")
+                check("删TXT：EPUB 不变", "\(count(origin: .local, format: .epub))", "3")
+                check("删TXT：同名 EPUB 保留", "\(count(origin: .local, format: .epub, title: "斗破苍穹"))", "1")
+
+                // 多选删除：只删明确选中的两本
+                LibraryStore.delete([epubHuozhe, remoteFanren], context: context)
+                check("多选删除：EPUB 3→2", "\(count(origin: .local, format: .epub))", "2")
+                check("多选删除：在线 4→3", "\(count(origin: .remote))", "3")
+                check("多选删除：进度 9→7", "\(countModel(ReadingProgress.self))", "7")
+                check("多选删除：书签 9→7", "\(countModel(Bookmark.self))", "7")
+                check("多选删除：文件清理共 4 次（4 本书）", "\(BookFileStore.deletedBookIDs.count)", "4")
+
+                // 删除后重新打开（新 context）：删除结果正确持久化
+                let fresh = ModelContext(container)
+                let freshBooks = (try? fresh.fetch(FetchDescriptor<Book>())) ?? []
+                check("重开验证：剩余书籍 7 本", "\(freshBooks.count)", "7")
+                check("重开验证：已删书不在库中", "\(freshBooks.contains { $0.title == "活着" || $0.title == "凡人修仙传" })", "false")
+                check("重开验证：同名书两源只剩书源B", "\(freshBooks.filter { $0.title == "斗破苍穹" && $0.origin == .remote }.count)", "1")
+            } catch {
+                check("删除隔离测试环境初始化", "\(error)", "无错误")
+            }
+        }
+
+        // ===== 20. HTML 实体统一解码 =====
+        print("\n—— 20. HTML 实体统一解码 ——")
+        func unescape(_ s: String) -> String {
+            s.replacingOccurrences(of: "\u{3000}", with: "⟦全角⟧")
+                .replacingOccurrences(of: "\u{2002}", with: "⟦半宽⟧")
+                .replacingOccurrences(of: "\u{2003}", with: "⟦EM⟧")
+                .replacingOccurrences(of: "\u{00A0}", with: "⟦NBSP⟧")
+                .replacingOccurrences(of: "\u{2009}", with: "⟦细⟧")
+        }
+        func checkEntity(_ name: String, _ input: String, _ expected: String) {
+            check(name, unescape(HTMLEntity.decode(input)), unescape(expected))
+        }
+        checkEntity("emsp → 全角空格", "&emsp;", "\u{3000}")
+        checkEntity("emsp 连续两个", "&emsp;&emsp;", "\u{3000}\u{3000}")
+        checkEntity("emsp 连续三个", "&emsp;&emsp;&emsp;", "\u{3000}\u{3000}\u{3000}")
+        checkEntity("ensp → 半角宽空格", "&ensp;", "\u{2002}")
+        checkEntity("nbsp → 不换行空格", "&nbsp;", "\u{00A0}")
+        checkEntity("nbsp 连续两个", "&nbsp;&nbsp;", "\u{00A0}\u{00A0}")
+        checkEntity("十进制实体 &#8195;", "&#8195;", "\u{2003}")
+        checkEntity("十六进制实体 &#x2003;", "&#x2003;", "\u{2003}")
+        checkEntity("十六进制大写 &#X3000;", "&#X3000;", "\u{3000}")
+        checkEntity("十进制 &#160;", "&#160;", "\u{00A0}")
+        checkEntity("&amp; → &", "&amp;", "&")
+        checkEntity("&lt;/&gt;", "&lt;a&gt;", "<a>")
+        checkEntity("&quot;/&apos;", "&quot;x&quot;", "\"x\"")
+        checkEntity("&hellip; → …", "&hellip;&hellip;", "……")
+        checkEntity("&mdash;/&middot;", "&mdash;&middot;", "—·")
+        checkEntity("大小写不敏感", "&EMSP;&Nbsp;", "\u{3000}\u{00A0}")
+        // 关键防双重解码用例
+        checkEntity("&amp;emsp; 保留字面", "&amp;emsp;", "&emsp;")
+        checkEntity("&amp;amp;emsp; 单遍展开", "&amp;amp;emsp;", "&amp;emsp;")
+        checkEntity("&amp;lt; 保留字面", "&amp;lt;", "&lt;")
+        checkEntity("未知实体原样保留", "&foobar;x", "&foobar;x")
+        checkEntity("缺分号畸形原样保留", "&emsp x", "&emsp x")
+        checkEntity("普通中文原样", "萧炎望着天空", "萧炎望着天空")
+        checkEntity("已解码正文不变化", "\u{3000}\u{3000}萧炎", "\u{3000}\u{3000}萧炎")
+        checkEntity("普通 & 符号不误伤", "A & B 公司", "A & B 公司")
+        checkEntity("正文混排", "第一段&emsp;&emsp;正文&hellip;", "第一段\u{3000}\u{3000}正文…")
+        check("检测：含已知实体", "\(HTMLEntity.containsKnownEntity("x&emsp;y"))", "true")
+        check("检测：数字实体", "\(HTMLEntity.containsKnownEntity("x&#8195;y"))", "true")
+        check("检测：纯中文跳过", "\(HTMLEntity.containsKnownEntity("萧炎望着天空"))", "false")
+        check("检测：普通 & 跳过", "\(HTMLEntity.containsKnownEntity("A & B"))", "false")
+        // 三处既有解码器统一委托后行为一致
+        check("HTMLEngine 委托", unescape(HTMLDocument.decodeEntities("&emsp;&emsp;缩进")), "⟦全角⟧⟦全角⟧缩进")
+        check("HTMLEngine 委托：单遍", unescape(HTMLDocument.decodeEntities("&amp;emsp;")), "&emsp;")
+        check("EPUB Tokenizer 委托", unescape(HTMLTokenizer.decodeEntities("&emsp;&ensp;缩进")), "⟦全角⟧⟦半宽⟧缩进")
+        check("BookSummaryText 委托", unescape(HTMLTextExtractor.decodeEntities(in: "&emsp;简介")), "⟦全角⟧简介")
+
+        // MARK: Java 运行时垫片（LegadoJavaRuntime）
+        print("\nJava 运行时垫片")
+        func js(_ code: String) -> String {
+            let context = LegadoRuleContext(source: BookSource.placeholder,
+                                            baseURL: URL(string: "https://jr.example/"))
+            return LegadoJavaScriptEngine.shared.evaluate(code, result: "", context: context).first ?? ""
+        }
+        func jsBytes(_ code: String) -> [Int] {
+            let raw = js("JSON.stringify(\(code))")
+            guard let data = raw.data(using: .utf8),
+                  let array = (try? JSONSerialization.jsonObject(with: data)) as? [Int] else { return [] }
+            return array
+        }
+        func md5hex(_ text: String) -> String {
+            let digest = Insecure.MD5.hash(data: Data(text.utf8))
+            return digest.map { String(format: "%02x", $0) }.joined()
+        }
+        func hex(_ bytes: [Int]) -> String {
+            bytes.map { String(format: "%02x", $0 & 0xFF) }.joined()
+        }
+        // MessageDigest：MD5 已知向量 + update 累积 + 无 Packages 前缀写法。
+        check("MD5 向量",
+              hex(jsBytes("Packages.java.security.MessageDigest.getInstance('MD5').digest(new Packages.java.lang.String('abc').getBytes('UTF-8'))")),
+              md5hex("abc"))
+        check("MD5 无 Packages 前缀",
+              hex(jsBytes("java.security.MessageDigest.getInstance('MD5').digest(new java.lang.String('abc').getBytes('UTF-8'))")),
+              md5hex("abc"))
+        check("SHA-256 update 累积",
+              js("var md=Packages.java.security.MessageDigest.getInstance('SHA-256');md.update(new Packages.java.lang.String('ab').getBytes('UTF-8'));md.update([99]);md.digest().map(function(x){return ('0'+(x&255).toString(16)).slice(-2);}).join('')"),
+              hex(SHA256.hash(data: Data("abc".utf8)).map { Int($0) }))
+        // java.lang.String：字节数组 ↔ 字符串往返（含 ISO-8859-1）。
+        check("String 往返 UTF-8",
+              js("String(new Packages.java.lang.String(new Packages.java.lang.String('斗破苍穹').getBytes('UTF-8'), 'UTF-8'))"),
+              "斗破苍穹")
+        check("String Latin1 往返",
+              js("var b=new Packages.java.lang.String('ab\\u00ff').getBytes('ISO-8859-1');''+b.length+','+b[2]"),
+              "3,255")
+        check("String Latin1 解码",
+              js("String(new Packages.java.lang.String([104,105,255], 'ISO-8859-1')).charCodeAt(2)"),
+              "255")
+        // java.util.Base64：RFC 4648 向量。
+        check("Base64 编码", js("Packages.java.util.Base64.getEncoder().encodeToString(new Packages.java.lang.String('foobar').getBytes('UTF-8'))"), "Zm9vYmFy")
+        check("Base64 解码", js("String(new Packages.java.lang.String(Packages.java.util.Base64.getDecoder().decode('Zm9vYmFy'), 'UTF-8'))"), "foobar")
+        check("Base64 中文往返", js("String(new Packages.java.lang.String(Packages.java.util.Base64.getDecoder().decode(Packages.java.util.Base64.getEncoder().encodeToString(new Packages.java.lang.String('萧炎').getBytes('UTF-8'))), 'UTF-8'))"), "萧炎")
+        // b64encode 余数组回归：曾把 1/2 字节余数组的第 2/3 字符误编码为 '=' 丢数据。
+        // RFC 4648 全向量（android.util.Base64.encodeToString 内部即 JS b64encode）。
+        check("b64encode 1 字节余数组",
+              js("Packages.android.util.Base64.encodeToString(new Packages.java.lang.String('fooba').getBytes('UTF-8'), 0)"),
+              "Zm9vYmE=")
+        check("b64encode 2 字节余数组",
+              js("Packages.android.util.Base64.encodeToString(new Packages.java.lang.String('foob').getBytes('UTF-8'), 0)"),
+              "Zm9vYg==")
+        check("b64encode 整组",
+              js("Packages.android.util.Base64.encodeToString(new Packages.java.lang.String('foobar').getBytes('UTF-8'), 0)"),
+              "Zm9vYmFy")
+        // javax.crypto AES：FIPS-197 ECB 向量 + CBC 往返。
+        // FIPS-197 C.1：key 000102…0f，明文 001122…ff → 69c4e0d86a7b0430d8cdb78070b4c55a（PKCS7 补整块）。
+        check("AES-ECB FIPS-197 向量",
+              js("var c=Packages.javax.crypto.Cipher.getInstance('AES/ECB/PKCS5Padding');c.init(Packages.javax.crypto.Cipher.ENCRYPT_MODE,new Packages.javax.crypto.spec.SecretKeySpec([0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],'AES'));c.doFinal([0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xaa,0xbb,0xcc,0xdd,0xee,0xff]).slice(0,16).map(function(x){return ('0'+(x&255).toString(16)).slice(-2);}).join('')"),
+              "69c4e0d86a7b0430d8cdb78070b4c55a")
+        check("AES-CBC 往返",
+              js("var k=[1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16];var iv=[9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9];var e=Packages.javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding');e.init(Packages.javax.crypto.Cipher.ENCRYPT_MODE,new Packages.javax.crypto.spec.SecretKeySpec(k,'AES'),new Packages.javax.crypto.spec.IvParameterSpec(iv));var d=Packages.javax.crypto.Cipher.getInstance('AES/CBC/PKCS5Padding');d.init(Packages.javax.crypto.Cipher.DECRYPT_MODE,new Packages.javax.crypto.spec.SecretKeySpec(k,'AES'),new Packages.javax.crypto.spec.IvParameterSpec(iv));var pt='斗破苍穹测试';var out=String(new Packages.java.lang.String(d.doFinal(e.doFinal(new Packages.java.lang.String(pt).getBytes('UTF-8'))),'UTF-8'));out===pt+''"),
+              "true")
+        // BigInteger：进制 / modPow / signum+bytes / 随机构造。
+        check("BigInteger 十六进制", js("new Packages.java.math.BigInteger('1a',16).toString(10)"), "26")
+        check("BigInteger modPow", js("Packages.java.math.BigInteger.valueOf(2).modPow(new Packages.java.math.BigInteger('10',16), new Packages.java.math.BigInteger('f',16)).toString(10)"), "1")
+        check("BigInteger signum+bytes", js("new Packages.java.math.BigInteger(1,[255,254]).toString(16)"), "fffe")
+        check("BigInteger 中文进制", js("var P=new Packages.java.math.BigInteger('fffffffffffffffffffffffffffffffeffffffff',16);P.subtract(Packages.java.math.BigInteger.ONE).compareTo(Packages.java.math.BigInteger.ZERO)"), "1")
+        check("BigInteger 随机构造",
+              js("var pk=new Packages.java.math.BigInteger(256,new Packages.java.security.SecureRandom());pk.toString(16).length>0&&pk.compareTo(Packages.java.math.BigInteger.ZERO)>=0"),
+              "true")
+        // java.util.UUID / Arrays / SecureRandom。
+        check("UUID 格式",
+              js("var u=Packages.java.util.UUID.randomUUID();/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(u)"),
+              "true")
+        check("Arrays.copyOfRange", js("JSON.stringify(Packages.java.util.Arrays.copyOfRange([1,2,3,4,5],1,3))"), "[2,3]")
+        check("SecureRandom.generateSeed", js("new Packages.java.security.SecureRandom().generateSeed(16).length===16"), "true")
+        // java.net.URL + 流垫片（不联网，验证接口形态与错误兜底）。
+        check("URL Connection 接口",
+              js("var c=new Packages.java.net.URL('https://jr.example/x').openConnection();c.setRequestMethod('POST');c.setDoOutput(true);var o=c.getOutputStream();o.write([104,105],0,2);o.close();''+c.getResponseCode()"),
+              "-1")
+        // cookie / cache API 存在且可调用。
+        check("cookie API 存在",
+              js("typeof cookie.removeCookie==='function'&&typeof cookie.getKey==='function'&&typeof cookie.get==='function'"),
+              "true")
+        check("cache put/get 往返",
+              js("cache.put('jr_key','值123');cache.get('jr_key')"),
+              "值123")
+        check("cache 带过期可读",
+              js("cache.put('jr_exp','新值',1);cache.get('jr_exp')"),
+              "新值")
+        // java.encodeURI（URLEncoder 语义：空格 → +）。
+        check("java.encodeURI", js("java.encodeURI('斗破 苍穹(a)')"), "%E6%96%97%E7%A0%B4+%E8%8B%8D%E7%A9%B9%28a%29")
+        check("java.decodeURI", js("java.decodeURI('%E6%96%97%E7%A0%B4+%E8%8B%8D%E7%A9%B9')"), "斗破 苍穹")
+        // source 对象补齐字段（乐读把搜索代码放备注、笔趣全家桶用 source.key）。
+        check("source.key/bookSourceComment",
+              js("source.key!==undefined&&typeof source.bookSourceComment==='string'"),
+              "true")
+        // java.createSymmetricCrypto（点众阅读：AES/CBC/Pkcs7Padding）。
+        // 底层 FIPS-197 C.1 向量（字节语义，直接传字节数组）：key=000102…0f，
+        // 明文=001122…ff → 69c4e0d8 6a7b0430 d8cdb780 70b4c55a（ECB/NoPadding）。
+        check("__aes FIPS-197 ECB 向量",
+              js("""
+                 var out=java.__aes('AES/ECB/NoPadding',true,[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15],null,[0,17,34,51,68,85,102,119,136,153,170,187,204,221,238,255]);
+                 var h='';for(var i=0;i<out.length;i++){var v=out[i]&255;h+=(v<16?'0':'')+v.toString(16);}h
+                 """),
+              "69c4e0d86a7b0430d8cdb78070b4c55a")
+        // RFC 4648 「foob」回归曾暴露 b64encode 对 2 字节余数组误编码为 '=' 丢数据；
+        // 该向量（openssl 对照）密文 32 字节 → 恰好覆盖 2 字节余数组。
+        check("createSymmetricCrypto CBC encryptBase64 向量",
+              js("""
+                 var c=java.createSymmetricCrypto('AES/CBC/Pkcs7Padding','0123456789abcdef','abcdef9876543210');
+                 c.encryptBase64('点众加密测试')
+                 """),
+              "HHUq1HSI11lTiKB7pKYqtipxcGczx95KmZ5jqydp6jw=")
+        check("createSymmetricCrypto CBC 往返",
+              js("""
+                 var c=java.createSymmetricCrypto('AES/CBC/Pkcs7Padding','0123456789abcdef','abcdef9876543210');
+                 var ct=c.encryptBase64('点众加密测试');
+                 c.decryptStr(ct)
+                 """),
+              "点众加密测试")
+        check("createSymmetricCrypto decryptStr Base64 密文",
+              js("""
+                 var c=java.createSymmetricCrypto('AES/CBC/Pkcs7Padding','0123456789abcdef','abcdef9876543210');
+                 var ct=c.encryptBase64('hello dianzhong');
+                 c.decryptStr(ct)
+                 """),
+              "hello dianzhong")
+        check("createSymmetricCrypto encryptHex/decryptStr 往返",
+              js("""
+                 var c=java.createSymmetricCrypto('AES/ECB/Pkcs7Padding','key1234567890abc');
+                 var h=c.encryptHex('x');
+                 var bs=[];for(var i=0;i<h.length;i+=2)bs.push(parseInt(h.substr(i,2),16));
+                 c.decryptStr(String.fromCharCode.apply(null,bs))
+                 """),
+              "x")
+        // 回归：charCodeAt 返回 double，push 构造的数组曾使 JSC 自动 [Int] 桥接
+        // Fatal crash（Unable to bridge NSNumber to Int）。改为 Any 手工转换后必须正常。
+        check("charCodeAt double 数组桥接不崩",
+              js("""
+                 var kb=[];var ks='key1234567890abc';
+                 for(var i=0;i<16;i++)kb.push(ks.charCodeAt(i));
+                 var out=java.__aes('AES/ECB/Pkcs7Padding',true,kb,null,[120]);
+                 out.length
+                 """),
+              "16")
+        // java.getElements（Legado 通用 API）：返回元素 outerHTML 数组。
+        check("java.getElements 返回 HTML 片段",
+              js("""
+                 var src='<div class="w"><ul><li>a</li><li>b</li></ul></div>';
+                 java.getElements('ul li').join('')
+                 """),
+              "<li>a</li><li>b</li>")
+        check("java.getElements 空页面返回空数组",
+              js("var src='';java.getElements('li').length"),
+              "0")
+        // `@put:{}` / `@get:{}` 变量语法解析（优质粉鲍等短剧集书源）。
+        check("splitPutRule 剥离后缀",
+              BookSourceService.splitPutRule("h3.-1@text@put:{t:@@h3.-1@text}")?.main ?? "",
+              "h3.-1@text")
+        check("splitPutRule 规则型 value",
+              BookSourceService.splitPutRule("h3@text@put:{t:@@h3.-1@text}")?.put.rule ?? "",
+              "@h3.-1@text")
+        check("splitPutRule 字面量 value",
+              BookSourceService.splitPutRule("a@href@put:{host:example.com}")?.put.literal ?? "",
+              "example.com")
+        check("splitPutRule 无后缀返回 nil",
+              String(describing: BookSourceService.splitPutRule("h3@text") == nil),
+              "true")
+        check("getRuleKey 提取变量名",
+              BookSourceService.getRuleKey("@get:{t}") ?? "",
+              "t")
+        // `result.` 前缀 JSON 路径归一化（追光阅读）。
+        check("normalizedJSONPath result 前缀",
+              BookSourceService.normalizedJSONPath("result.detailedBookInfo.bookChapterAllInfo"),
+              "$.result.detailedBookInfo.bookChapterAllInfo")
+        check("normalizedJSONPath 裸 result",
+              BookSourceService.normalizedJSONPath("result"),
+              "$.result")
+        check("normalizedJSONPath 普通规则原样",
+              BookSourceService.normalizedJSONPath("$.data.list"),
+              "$.data.list")
+
+        // `<js>...</js>尾随选择器`（全本小说等 14 条书源的列表写法）。
+        check("jsRemainder 提取尾随选择器",
+              LegadoRuleEngine.jsRemainder("<js>\nlist.join('')\n</js>ul li a") ?? "",
+              "ul li a")
+        check("jsRemainder 无尾随段返回 nil",
+              String(describing: LegadoRuleEngine.jsRemainder("<js>list.join('')</js>") == nil),
+              "true")
+        check("jsRemainder @js: 形式无尾随段",
+              String(describing: LegadoRuleEngine.jsRemainder("@js:[1]") == nil),
+              "true")
+        check("jsBody 不受 jsRemainder 影响",
+              LegadoRuleEngine.jsBody("<js>list.join('')</js>ul li a") ?? "",
+              "list.join('')")
+
+        // MARK: - 九宫格翻页区域
+
+        do throws {
+            let d = TapZoneSettings.default
+            // 默认布局：左侧上一页、右侧下一页、上下中下一页、中间菜单。
+            check("默认左上一页", d.action(for: .topLeft).rawValue, "上一页")
+            check("默认左中上一页", d.action(for: .middleLeft).rawValue, "上一页")
+            check("默认左下上一页", d.action(for: .bottomLeft).rawValue, "上一页")
+            check("默认右中下一页", d.action(for: .middleRight).rawValue, "下一页")
+            check("默认上中下一页", d.action(for: .topCenter).rawValue, "下一页")
+            check("默认下中下一页", d.action(for: .bottomCenter).rawValue, "下一页")
+            check("中间固定菜单", d.action(for: .center).rawValue, "菜单")
+
+            // 坐标映射：3×3 均分，边界比例归属下一列/行。
+            check("映射左上", d.zone(at: 0.1, ratioY: 0.1).rawValue, "topLeft")
+            check("映射正中", d.zone(at: 0.5, ratioY: 0.5).rawValue, "center")
+            check("映射右下", d.zone(at: 0.9, ratioY: 0.9).rawValue, "bottomRight")
+            check("映射边界 1/3 归中列", d.zone(at: 1.0 / 3.0, ratioY: 0.1).rawValue, "topCenter")
+            check("映射边界 2/3 归右列", d.zone(at: 2.0 / 3.0, ratioY: 0.5).rawValue, "middleRight")
+            check("映射 0 值", d.zone(at: 0, ratioY: 0).rawValue, "topLeft")
+
+            // 编辑：center 不可改。
+            var edited = d
+            edited.set(.menu, for: .topRight)
+            edited.set(.none2, for: .bottomLeft)
+            edited.set(.next, for: .center)
+            check("编辑 topRight 生效", edited.action(for: .topRight).rawValue, "菜单")
+            check("编辑 bottomLeft 生效", edited.action(for: .bottomLeft).rawValue, "无操作")
+            check("center 不可修改", edited.action(for: .center).rawValue, "菜单")
+            check("其他区域不受影响", edited.action(for: .middleLeft).rawValue, "上一页")
+
+            // Codable roundtrip + 缺键兼容（旧配置无 tapZones 字段）。
+            let encoder = JSONEncoder()
+            let decoder = JSONDecoder()
+            let data = try JSONEncoder().encode(edited)
+            let restored = try JSONDecoder().decode(TapZoneSettings.self, from: data)
+            check("Codable roundtrip topRight", restored.action(for: .topRight).rawValue, "菜单")
+            check("Codable roundtrip bottomLeft", restored.action(for: .bottomLeft).rawValue, "无操作")
+
+            // 缺失全部键 → 全部回落默认。
+            let emptyJSON = Data("{}".utf8)
+            let legacy = try decoder.decode(TapZoneSettings.self, from: emptyJSON)
+            check("缺键回落默认 topLeft", legacy.action(for: .topLeft).rawValue, "上一页")
+            check("缺键回落默认 bottomRight", legacy.action(for: .bottomRight).rawValue, "下一页")
+        } catch {
+            check("九宫格 Codable 测试异常", String(describing: error), "无")
+        }
+
+        // MARK: - 高级设置：性能配置模型与存储
+
+        do {
+            let d = ReaderPerformanceSettings.default
+            check("默认搜索并发", String(d.searchConcurrency), "5")
+            check("默认搜索超时", String(d.searchTimeout), "15")
+            check("默认目录并发", String(d.catalogConcurrency), "3")
+            check("默认目录超时", String(d.catalogTimeout), "20")
+            check("默认正文并发", String(d.contentConcurrency), "2")
+            check("默认正文超时", String(d.contentTimeout), "30")
+            check("默认预缓存开关", String(d.preloadEnabled), "true")
+            check("默认预缓存数量", String(d.preloadCount), "3")
+            check("默认预缓存并发", String(d.preloadConcurrency), "1")
+
+            let suite = UserDefaults(suiteName: "reader.perf.tests")!
+            suite.removePersistentDomain(forName: "reader.perf.tests")
+            let store = ReaderPerformanceStore(defaults: suite)
+            var s = store.settings
+            s.searchConcurrency = 25          // 超上限，落盘时钳制由读取兜底
+            s.contentTimeout = 500            // 超上限
+            s.preloadCount = 0                // 0 = 关闭
+            s.preloadEnabled = false
+            store.settings = s
+            let reloaded = store.settings
+            check("搜索并发越界钳制", String(reloaded.searchConcurrency), "20")
+            check("正文超时越界钳制", String(reloaded.contentTimeout), "120")
+            check("预缓存 0 章保留", String(reloaded.preloadCount), "0")
+            check("预缓存开关落盘", String(reloaded.preloadEnabled), "false")
+
+            // 损坏数据：键存在但值为 0 → 回退默认。
+            suite.set(0, forKey: "reader.perf.searchConcurrency")
+            check("损坏值回退默认", String(store.settings.searchConcurrency), "5")
+
+            // 旧版 BookSourceRuntime 三键迁移：未设新键时继承旧值（独立 suite 验证迁移路径）。
+            let legacy = UserDefaults(suiteName: "reader.perf.legacy")!
+            legacy.removePersistentDomain(forName: "reader.perf.legacy")
+            legacy.set(6, forKey: "booksource.runtime.threads")
+            legacy.set(30, forKey: "booksource.runtime.timeout")
+            legacy.set(4, forKey: "booksource.runtime.preload")
+            let migrated = ReaderPerformanceStore(defaults: legacy).settings
+            check("旧并发键迁移", String(migrated.searchConcurrency), "6")
+            check("旧超时键迁移", String(migrated.searchTimeout), "30")
+            check("正文超时取旧值与默认较大者", String(migrated.contentTimeout), "30")
+            check("旧预缓存键迁移", String(migrated.preloadCount), "4")
+            legacy.removePersistentDomain(forName: "reader.perf.legacy")
+
+            // 恢复默认只重置本页面。
+            var modified = ReaderPerformanceSettings.default
+            modified.searchConcurrency = 12
+            store.settings = modified
+            store.resetToDefault()
+            check("恢复默认后搜索并发复位", String(store.settings.searchConcurrency), "5")
+        }
+
+        // 并发闸门：真实异步任务下同时执行数不超过上限。
+        do {
+            let result = await gateRun(limit: 3)
+            check("并发闸门峰值≤上限", String(result.peak), "3")
+            check("并发闸门全部任务完成", String(result.completed), "30")
+        }
+
+        print("\n结果：\(passed) 通过，\(failed) 失败")
+        exit(failed == 0 ? 0 : 1)
+    }
+}

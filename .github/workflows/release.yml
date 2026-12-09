@@ -1,0 +1,130 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '版本号（手动触发时使用，例如 1.0.0）'
+        required: false
+        default: '1.0.0'
+      runner:
+        description: 'macOS runner 标签（hosted runner 容量不足时换一个镜像重试）'
+        required: false
+        default: 'macos-latest'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build & Release
+    # 默认 macos-latest；手动触发时可指定 macos-14 / macos-15 等镜像，
+    # 用于「The job was not acquired by Runner of type hosted」这类
+    # GitHub 侧容量不足的排队失败后换池重试。
+    runs-on: ${{ inputs.runner || 'macos-latest' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        run: |
+          echo "Default: $(xcode-select -p)"
+          NEWEST="$(ls -d /Applications/Xcode_[0-9]*.app 2>/dev/null | sort -V | tail -1 || true)"
+          if [ -n "$NEWEST" ]; then
+            echo "Switching to $NEWEST"
+            sudo xcode-select -s "$NEWEST"
+          fi
+          xcodebuild -version
+          xcodebuild -list -project SwiftRead.xcodeproj
+
+      - name: Resolve version
+        id: version
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="${{ github.event.inputs.version }}"
+            if [ -z "$VERSION" ]; then VERSION="1.0.0"; fi
+          fi
+          echo "value=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Building version ${VERSION}"
+
+      - name: Build (unsigned)
+        run: |
+          xcodebuild \
+            -project SwiftRead.xcodeproj \
+            -scheme SwiftRead \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            MARKETING_VERSION="${{ steps.version.outputs.value }}" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        id: package
+        run: |
+          set -euo pipefail
+          APP_PATH="$(find build/DerivedData/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "$APP_PATH" ]; then
+            echo "未找到编译产物 .app" >&2
+            exit 1
+          fi
+          echo "App: $APP_PATH"
+          APP_NAME="$(basename "$APP_PATH" .app)"
+          lipo -info "$APP_PATH/$APP_NAME" || true
+
+          IPA="Lereader-${{ steps.version.outputs.value }}-unsigned.ipa"
+          rm -rf Payload "$IPA"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry "$IPA" Payload
+          rm -rf Payload
+
+          ls -lh "$IPA"
+          shasum -a 256 "$IPA" | tee "${IPA}.sha256"
+          echo "ipa=${IPA}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Lereader-${{ steps.version.outputs.value }}-unsigned
+          path: |
+            ${{ steps.package.outputs.ipa }}
+            ${{ steps.package.outputs.ipa }}.sha256
+          if-no-files-found: error
+
+      - name: Resolve release notes
+        id: notes
+        run: |
+          VERSION="${{ steps.version.outputs.value }}"
+          FILE="docs/release-notes/${VERSION}.md"
+          if [ ! -f "$FILE" ]; then
+            echo "未找到 $FILE，使用通用说明"
+            printf '## 闲阅 %s\n\n未签名 IPA，产物由 GitHub Actions 在 macOS runner 上构建。\n\n> **本包未签名，无法直接安装**，需重签后使用。\n' "$VERSION" > release-notes.md
+            FILE="release-notes.md"
+          fi
+          echo "path=$FILE" >> "$GITHUB_OUTPUT"
+          echo "使用发布说明: $FILE"
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: 闲阅 ${{ steps.version.outputs.value }}
+          draft: false
+          prerelease: false
+          make_latest: true
+          generate_release_notes: false
+          body_path: ${{ steps.notes.outputs.path }}
+          files: |
+            ${{ steps.package.outputs.ipa }}
+            ${{ steps.package.outputs.ipa }}.sha256

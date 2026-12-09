@@ -1,0 +1,148 @@
+name: Publish Existing Build
+
+# macOS runner 排队时，直接复用某次成功构建的 IPA 产物发布 / 修正 Release，不重新编译。
+# 只跑 ubuntu，通常几十秒完成。
+#
+# 用途有两个：
+#   1. 排队太久，想先把已有产物发出去；
+#   2. 发布出来的标题 / 说明不对，想用仓库里的发布说明重新覆盖一次。
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: '来源构建的 run_id（留空则自动取最近一次成功的 Build Unsigned IPA）'
+        required: false
+        default: ''
+      tag:
+        description: '发布到哪个 tag（手动触发时填写，例如 v1.0.8）'
+        required: false
+        default: ''
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/publish-existing.yml'
+      - 'docs/release-notes/**'
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  publish:
+    name: Publish from artifact
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # 需要历史提交来对比「这次 push 改了哪个发布说明」，浅克隆拿不到 before。
+          fetch-depth: 0
+
+      - name: Resolve source run
+        id: src
+        run: |
+          set -euo pipefail
+          RUN_ID="${{ inputs.run_id }}"
+          TAG="${{ inputs.tag }}"
+          # push 触发时 inputs 为空：从本次改动的发布说明文件名推导 tag，
+          # 绝不回落到固定默认值（曾经把 v1.0.0 的 Release 覆盖成新版本产物）。
+          if [ -z "$TAG" ]; then
+            TAG="$(git diff --name-only "${{ github.event.before }}" "${{ github.sha }}" -- docs/release-notes \
+              | head -1 | sed -E 's#.*/([^/]+)\.md$#v\1#')"
+          fi
+          if [ -z "$TAG" ]; then
+            # 回退：本次没有改动发布说明（例如只改了 workflow），
+            # 用版本号最大的那份说明，即当前最新版本。
+            LATEST="$(ls docs/release-notes/*.md 2>/dev/null | sort -V | tail -1)"
+            if [ -n "$LATEST" ]; then TAG="v$(basename "$LATEST" .md)"; fi
+          fi
+          if [ -z "$TAG" ]; then
+            echo "无法确定要发布的 tag（既没有输入，也没有可用的发布说明）" >&2
+            exit 1
+          fi
+          echo "目标 tag: $TAG"
+          # 产物必须与目标 tag 对应：tag 触发的构建 run 的 head_branch 就是 tag 名。
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$(gh api \
+              "repos/${{ github.repository }}/actions/workflows/release.yml/runs?status=success&per_page=100" \
+              --jq "[.workflow_runs[] | select(.head_branch == \"$TAG\")][0].id // empty")"
+          fi
+          if [ -z "$RUN_ID" ]; then
+            RUN_ID="$(gh api \
+              "repos/${{ github.repository }}/actions/workflows/release.yml/runs?status=success&per_page=1" \
+              --jq '.workflow_runs[0].id')"
+          fi
+          if [ -z "$RUN_ID" ] || [ "$RUN_ID" = "null" ]; then
+            echo "没有找到可用的成功构建" >&2
+            exit 1
+          fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          VERSION="${TAG#v}"
+          NOTES="docs/release-notes/${VERSION}.md"
+          if [ ! -f "$NOTES" ]; then
+            echo "缺少发布说明 $NOTES" >&2
+            exit 1
+          fi
+          echo "notes=$NOTES" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "来源 run: $RUN_ID → tag: $TAG → 说明: $NOTES"
+
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          pattern: Lereader-*-unsigned
+          merge-multiple: true
+          run-id: ${{ steps.src.outputs.run_id }}
+          github-token: ${{ github.token }}
+          path: dist
+
+      - name: Inspect artifact
+        run: |
+          set -euo pipefail
+          ls -lh dist
+          IPA="$(ls dist/*.ipa | head -1)"
+          # 版本校验：绝不把别的版本的包挂到这个 tag 上。
+          VERSION="${{ steps.src.outputs.version }}"
+          case "$(basename "$IPA")" in
+            *"$VERSION"*) ;;
+            *) echo "产物 $(basename "$IPA") 与版本 $VERSION 不匹配，终止发布" >&2; exit 1 ;;
+          esac
+          echo "sha256: $(sha256sum "$IPA" | awk '{print $1}')"
+          [ -f "$IPA.sha256" ] && echo "附带校验文件: $(cat "$IPA.sha256")"
+
+      - name: Publish release
+        env:
+          TAG: ${{ steps.src.outputs.tag }}
+          VERSION: ${{ steps.src.outputs.version }}
+          NOTES: ${{ steps.src.outputs.notes }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "删除旧 Release（保留 tag）后重建，修复因 tag 重建导致的孤儿发布"
+            gh release delete "$TAG" --yes
+            sleep 3
+          fi
+          # 只有版本号最大的那份说明才标记为 latest：
+          # 补发旧版本时不能把 latest 抢走。
+          NEWEST_TAG="v$(ls docs/release-notes/*.md | sort -V | tail -1 | xargs basename | sed 's/\.md$//')"
+          LATEST_FLAG=""
+          [ "$TAG" = "$NEWEST_TAG" ] && LATEST_FLAG="--latest"
+          echo "创建 Release $TAG（latest: ${LATEST_FLAG:-否}，最新版本: $NEWEST_TAG）"
+          gh release create "$TAG" \
+            --verify-tag \
+            --draft=false \
+            --prerelease=false \
+            $LATEST_FLAG \
+            --title "闲阅 ${VERSION}" \
+            --notes-file "$NOTES"
+          echo "上传附件"
+          gh release upload "$TAG" dist/* --clobber
+          echo "--- 最终状态 ---"
+          gh release view "$TAG" --json tagName,name,isDraft,isPrerelease,assets \
+            --jq '{tag:.tagName,name:.name,draft:.isDraft,prerelease:.isPrerelease,assets:[.assets[].name]}'

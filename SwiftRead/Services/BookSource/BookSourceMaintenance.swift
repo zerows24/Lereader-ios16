@@ -1,0 +1,240 @@
+import Foundation
+
+/// 导入时对重复书源的处理方式。
+///
+/// 默认跳过，避免用户重复导入一份合集就把已有配置冲掉；
+/// 覆盖只替换书源定义本身，不改变书架里的远程书籍与阅读进度。
+enum BookSourceDuplicatePolicy: String, CaseIterable, Identifiable {
+    case skip
+    case overwrite
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .skip: return "跳过重复"
+        case .overwrite: return "覆盖已有"
+        }
+    }
+
+    var detail: String {
+        switch self {
+        case .skip: return "保留本地已有的同名 / 同址书源，只新增不存在的条目。"
+        case .overwrite: return "用新导入的规则替换旧书源定义；书源标识、启用状态和书架书籍保持不变。"
+        }
+    }
+}
+
+/// 一次导入的落库结果。失败条目不落库，但必须能被统计到。
+struct BookSourceImportOutcome: Equatable {
+    var added = 0
+    var replaced = 0
+    var skipped = 0
+    var invalid = 0
+
+    var summary: String {
+        var parts: [String] = []
+        if added > 0 { parts.append("新增 \(added)") }
+        if replaced > 0 { parts.append("覆盖 \(replaced)") }
+        if skipped > 0 { parts.append("跳过重复 \(skipped)") }
+        if invalid > 0 { parts.append("无法解析 \(invalid)") }
+        return parts.isEmpty ? "没有可导入的书源。" : parts.joined(separator: "，") + "。"
+    }
+
+    var didChange: Bool { added > 0 || replaced > 0 }
+}
+
+/// 书源能力概览。只读本地 JSON，不发网络请求，所以打开详情页不会打站点。
+struct BookSourceCapabilities: Equatable {
+    var hasExplore = false
+    var hasSearch = false
+    var hasBookInfo = false
+    var hasToc = false
+    var hasContent = false
+
+    /// 搜索是否真正可用：要么写了 searchUrl，要么写了 ruleSearch.bookList。
+    var canSearch: Bool { hasSearch }
+}
+
+/// 导入计划：把解析结果按去重键分成「新增 / 重复」两组。
+struct BookSourceImportPlan {
+    var fresh: [BookSource] = []
+    var duplicates: [BookSource] = []
+
+    var candidateCount: Int { fresh.count + duplicates.count }
+}
+
+enum BookSourceMaintenance {
+
+    // MARK: - 去重键
+
+    static func key(url: String, name: String) -> String {
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !trimmedURL.isEmpty { return "url:" + trimmedURL }
+        return "name:" + name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    // MARK: - 导入计划
+
+    /// 生成导入计划。重复判断与 `BookSource.dedupeKey` 完全一致，
+    /// 不另建一套规则，避免 UI 说重复、落库却新增。
+    static func plan(candidates: [BookSource], existing: [BookSource]) -> BookSourceImportPlan {
+        let keys = Set(existing.map(\.dedupeKey))
+        var plan = BookSourceImportPlan()
+        var incoming = keys
+        for item in candidates {
+            let key = item.dedupeKey
+            if keys.contains(key) {
+                plan.duplicates.append(item)
+            } else if incoming.contains(key) {
+                // 同一批导入里重复出现的，算作重复，避免一次导入塞进两条同址书源。
+                plan.duplicates.append(item)
+            } else {
+                incoming.insert(key)
+                plan.fresh.append(item)
+            }
+        }
+        return plan
+    }
+
+    /// 覆盖写入时保留的字段：标识、导入时间、启用状态、合集名（新值缺失时）。
+    /// 保留 `id` 是关键 —— 书架书籍用 `sourceID` 找书源，换 ID 会让书全部失效。
+    static func merged(_ incoming: BookSource, onto existing: BookSource) -> BookSource {
+        var result = incoming
+        result.id = existing.id
+        result.importedAt = existing.importedAt
+        result.enabled = existing.enabled
+        if result.collectionName == nil || result.collectionName?.isEmpty == true {
+            result.collectionName = existing.collectionName
+        }
+        return result
+    }
+
+    // MARK: - 导出
+
+    /// 导出为阅读 3.0 可重新导入的 JSON 数组。
+    ///
+    /// 只写书源定义本身：原始 JSON 的全部字段（含 jsLib、header、规则、分页）
+    /// 原样保留，同时把管理页可编辑的名称 / 分组 / 地址 / 启用状态同步进去。
+    /// 运行期变量（`BookSourceVariableStore`）与 Cookie 不写入导出文件。
+    static func exportData(sources: [BookSource], pretty: Bool = true) throws -> Data {
+        let objects: [Any] = sources.compactMap { source in
+            var object = source.jsonObject
+            guard !object.isEmpty else { return nil }
+            object["bookSourceName"] = source.name
+            if !source.group.isEmpty { object["bookSourceGroup"] = source.group }
+            if !source.sourceURL.isEmpty { object["bookSourceUrl"] = source.sourceURL }
+            object["enabled"] = source.enabled
+            return object
+        }
+        guard !objects.isEmpty else {
+            throw BookSourceMaintenanceError.nothingToExport
+        }
+        var options: JSONSerialization.WritingOptions = [.withoutEscapingSlashes]
+        if pretty { options.insert(.prettyPrinted) }
+        return try JSONSerialization.data(withJSONObject: objects, options: options)
+    }
+
+    /// 导出文件名：单条用书源名，多条带数量。
+    static func exportFilename(sources: [BookSource]) -> String {
+        if sources.count == 1, let name = sources.first?.name, !name.isEmpty {
+            return sanitized(name) + ".json"
+        }
+        return "闲阅书源-\(sources.count)条.json"
+    }
+
+    private static func sanitized(_ text: String) -> String {
+        let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
+        return text.components(separatedBy: invalid).joined(separator: "_")
+    }
+
+    // MARK: - 编辑校验
+
+    /// 返回 nil 表示可以保存，否则是给用户看的具体原因。
+    static func editValidation(name: String,
+                               url: String,
+                               existing: [BookSource],
+                               originalID: UUID) -> String? {
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return "书源名称不能为空。" }
+
+        let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedURL.isEmpty else { return "书源地址不能为空，否则无法与已有书源区分。" }
+        if let scheme = URL(string: trimmedURL)?.scheme?.lowercased(),
+           scheme != "http", scheme != "https" {
+            return "书源地址必须是 http 或 https 链接，当前为 \(scheme)://。"
+        }
+
+        let key = self.key(url: trimmedURL, name: trimmedName)
+        if let clash = existing.first(where: { $0.id != originalID && $0.dedupeKey == key }) {
+            return "「\(clash.name)」已经使用了同一地址，请先修改那一条再保存。"
+        }
+        return nil
+    }
+
+    // MARK: - 能力概览
+
+    /// capabilities 的进程内缓存：键包含 rawJSON 指纹，书源定义一变自动失效。
+    ///
+    /// `jsonObject` 每次调用都会把 rawJSON 完整反序列化一遍；搜索范围解析、
+    /// 换源候选、发现页过滤等调用方在列表渲染路径上反复对全部书源调用它，
+    /// 书源一多就会把主线程拖卡。NSCache 线程安全，重复计算也无害。
+    private static let capabilityCache = NSCache<NSString, CapabilityBox>()
+
+    static func capabilities(of source: BookSource) -> BookSourceCapabilities {
+        let key = "\(source.id.uuidString)-\(source.rawJSON.hashValue)-\(source.exploreURL)-\(source.searchURL)" as NSString
+        if let hit = capabilityCache.object(forKey: key) {
+            return hit.value
+        }
+        var result = BookSourceCapabilities()
+        let exploreRule = source.ruleDictionary("ruleExplore")
+        result.hasExplore = !source.exploreURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(exploreRule["bookList"] ?? "").isEmpty
+        let searchRule = source.ruleDictionary("ruleSearch")
+        result.hasSearch = !source.searchURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !(searchRule["bookList"] ?? "").isEmpty
+        result.hasBookInfo = !source.ruleDictionary("ruleBookInfo").isEmpty
+        result.hasToc = !(source.ruleDictionary("ruleToc")["chapterList"] ?? "").isEmpty
+        result.hasContent = !(source.ruleDictionary("ruleContent")["content"] ?? "").isEmpty
+        capabilityCache.setObject(CapabilityBox(result), forKey: key)
+        return result
+    }
+
+    private final class CapabilityBox {
+        let value: BookSourceCapabilities
+        init(_ value: BookSourceCapabilities) { self.value = value }
+    }
+
+    /// 是否具备参与多书源搜索的资格：已启用、文本类型、有搜索入口。
+    static func canSearch(_ source: BookSource) -> Bool {
+        source.enabled && source.type == 0 && capabilities(of: source).canSearch
+    }
+
+    // MARK: - 删除范围
+
+    /// 删除书源前给用户看的影响说明。删除只动书源与它的变量空间，
+    /// 书架书籍、阅读进度、章节缓存都不在删除范围内。
+    static func deletionMessage(for source: BookSource, remoteBookCount: Int) -> String {
+        var lines = ["将从书源列表移除《\(source.name)》。",
+                     "该书源的持久化变量（token、动态域名等）会一并清理。"]
+        if remoteBookCount > 0 {
+            lines.append("书架里有 \(remoteBookCount) 本来自该书源的远程书籍会保留，阅读进度不变；"
+                         + "在书源恢复前它们会标记为「书源已删除」。")
+        } else {
+            lines.append("书架中没有来自该书源的远程书籍。")
+        }
+        lines.append("章节缓存与阅读进度不受影响。")
+        return lines.joined(separator: "\n")
+    }
+}
+
+enum BookSourceMaintenanceError: LocalizedError {
+    case nothingToExport
+
+    var errorDescription: String? {
+        switch self {
+        case .nothingToExport:
+            return "没有可导出的书源。"
+        }
+    }
+}

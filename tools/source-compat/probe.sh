@@ -1,0 +1,19 @@
+#!/bin/bash
+# 目录链路探针：打印某条书源的详情响应、tocUrl 求值、chapterList 命中情况。
+# 用法：tools/source-compat/probe.sh <BookSources.json> <书源名关键字> [输出目录]
+set -e
+
+ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+WORK="$(mktemp -d)"
+trap 'rm -rf "$WORK"' EXIT
+
+cp "$ROOT/SwiftRead/Models/BookSource.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/Chapter.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Models/RemoteBookLink.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/Remote/RemoteChapterCache.swift" "$WORK/"
+cp "$ROOT/SwiftRead/Services/BookSource/"{LegadoCompat,XPathEngine,JsoupBridge,BookSourceVariableStore,BookSourceRuntime,ContentQuality,HTMLEngine,LegadoRuleEngine,LegadoJavaScriptEngine,LegadoJavaRuntime,BookSourceNetwork,BookSourceService}.swift "$WORK/"
+cp "$ROOT/SwiftRead/Services/HTMLEntity.swift" "$WORK/"
+cp "$ROOT/tools/source-compat/Probe.swift" "$WORK/"
+
+swiftc -O -o "$WORK/probe" "$WORK"/*.swift
+"$WORK/probe" "$@"
