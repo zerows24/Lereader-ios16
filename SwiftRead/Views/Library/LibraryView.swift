@@ -68,11 +68,6 @@ struct LibraryView: View {
                                     },
                                     onCancel: { showUIKitImporter = false })
             }
-            .fullScreenCover(item: $selectedBook) { book in
-                ReaderContainerView(book: book)
-                    .environmentObject(themeManager)
-                    .environmentObject(appSettings)
-            }
             .sheet(item: $detailBook) { book in
                 if book.isRemote {
                     RemoteShelfDetailView(book: book)
@@ -145,6 +140,13 @@ struct LibraryView: View {
             .onChange(of: books.count) { _ in selection.prune(keeping: visibleBooks) }
         }
         .tint(Color(hex: appSettings.appAccentHex))
+        // 阅读器单独挂在 NavigationStack 外层：iOS 16 上同一视图叠加多个
+        // sheet / fullScreenCover 时后者可能被吞掉，移出去后弹出更可靠。
+        .fullScreenCover(item: $selectedBook) { book in
+            ReaderContainerView(book: book)
+                .environmentObject(themeManager)
+                .environmentObject(appSettings)
+        }
     }
 
     /// 处理系统投递进来的文件：字体走字体注册，TXT/EPUB 走统一导入服务。
@@ -275,9 +277,11 @@ struct LibraryView: View {
                     .padding(6)
             }
         }
-        .bookPressable(enabled: !selection.isManaging,
-                       onChange: { setPressed(book, $0) })
-        .onTapGesture { handleTap(book) }
+        .bookPressButton {
+            handleTap(book)
+        } onChange: { pressing in
+            setPressed(book, pressing)
+        }
         .accessibilityElement(children: .contain)
         .accessibilityAddTraits(.isButton)
         .animation(.easeOut(duration: 0.18), value: selected)
@@ -311,10 +315,12 @@ struct LibraryView: View {
                             }
                         }
                         .contentShape(Rectangle())
-                        .bookPressable(enabled: !selection.isManaging,
-                                       onChange: { setPressed(book, $0) })
                         .contextMenu(if: !selection.isManaging) { bookContextMenu(book) }
-                        .onTapGesture { handleTap(book) }
+                        .bookPressButton {
+                            handleTap(book)
+                        } onChange: { pressing in
+                            setPressed(book, pressing)
+                        }
                         .accessibilityAddTraits(.isButton)
                         .animation(.easeOut(duration: 0.18), value: selected)
                         .task { chapterInfoStore.load(for: book) }
@@ -750,29 +756,24 @@ struct LibraryView: View {
 
 }
 
-/// 按下即反馈、松手回弹；长按菜单由系统 contextMenu 负责。
-private struct BookPressable: ViewModifier {
-    let enabled: Bool
+/// 用 Button 承载点击：iOS 16 上同一视图挂 onLongPressGesture 会吞掉 tap，
+/// 表现为点击书籍进入管理/阅读都没反应；按下状态改由 ButtonStyle 的 isPressed 提供。
+private struct BookPressButtonStyle: ButtonStyle {
     let onChange: (Bool) -> Void
 
-    func body(content: Content) -> some View {
-        if enabled {
-            // minimumDuration 设为无限：只取按下/松手状态，永远不会触发完成回调，
-            // 与 contextMenu 的长按手势不冲突。
-            content.onLongPressGesture(minimumDuration: .infinity,
-                                       maximumDistance: 10,
-                                       pressing: onChange,
-                                       perform: {})
-        } else {
-            content
-        }
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed) { value in
+                onChange(value)
+            }
     }
 }
 
 private extension View {
-    func bookPressable(enabled: Bool,
-                       onChange: @escaping (Bool) -> Void) -> some View {
-        modifier(BookPressable(enabled: enabled, onChange: onChange))
+    func bookPressButton(action: @escaping () -> Void,
+                         onChange: @escaping (Bool) -> Void) -> some View {
+        Button(action: action) { self }
+            .buttonStyle(BookPressButtonStyle(onChange: onChange))
     }
 
     /// 条件挂 contextMenu：管理模式下长按不弹书籍菜单。
